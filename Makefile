@@ -1,4 +1,4 @@
-.PHONY: help install world simulate plot validate all test lint clean open1 open1-smoke
+.PHONY: help install world simulate plot validate all test lint clean open1 open1-smoke failure-map failure-map-smoke
 
 help:
 	@echo "make install   - install package + dev dependencies"
@@ -9,6 +9,8 @@ help:
 	@echo "make validate  - run the four validation checks"
 	@echo "make open1     - OPEN-1 500-trial campaigns into output/open1/"
 	@echo "make open1-smoke - OPEN-1 2-trial smoke into output/open1/"
+	@echo "make failure-map - failure/tip-risk map from OPEN-1 CSV (isolated)"
+	@echo "make failure-map-smoke - 2-trial failure-map smoke (isolated)"
 	@echo "make test      - pytest"
 	@echo "make lint      - ruff"
 	@echo "make clean     - remove generated artifacts"
@@ -33,6 +35,12 @@ open1:
 
 open1-smoke:
 	python -m lunar_lander.open1_campaigns --trials 2 --seed 42
+
+failure-map:
+	python -m lunar_lander.failure_map
+
+failure-map-smoke:
+	python -m lunar_lander.failure_map --trials 2 --seed 42
 
 all: validate
 	@echo ""

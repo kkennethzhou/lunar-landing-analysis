@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Failure / tip-risk site map from OPEN-1 touchdown outcomes
+  (`python -m lunar_lander.failure_map`), with bootstrap comparison to the
+  published force-map 55.0 m spread. Digests under `docs/failure_map/`.
+  Does not close issue #3 and does not change the force–slope `|r| = 0.2`
+  bar or overwrite the published force map.
 - OPEN-1 experiment scaffolding for issue #3: touchdown and foot-position
   logging, validator support for the harsh heightmap and contact-site
   terrain metrics, low-drift control (`--zero-drift`), and

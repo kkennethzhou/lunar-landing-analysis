@@ -49,7 +49,11 @@ from scipy import stats
 
 from lunar_lander.paths import RESULTS_CSV as CSV_PATH
 from lunar_lander.paths import VALIDATION_STATS as STATS_OUT_PATH
-from lunar_lander.site_selection import recommended_site
+from lunar_lander.site_selection import (
+    bootstrap_recommended_sites,
+    bootstrap_spread_95pct,
+    recommended_site,
+)
 from lunar_lander.terrain_metrics import (
     feet_terrain,
     foot_xy_from_row,
@@ -453,29 +457,16 @@ def run_validation(
             else:
                 print("  PASS: recommended site is not just reproducing trial density.")
 
-    # 3. Bootstrap stability
+    # 3. Bootstrap stability (shared helper with failure_map.py)
     print("\n[3] Bootstrap (1000 resamples with replacement):")
-    rng = np.random.default_rng(42)
-    n = len(xs)
-    boot_x, boot_y = [], []
-    if n >= 1:
-        for _ in range(1000):
-            idx = rng.integers(0, n, n)
-            bx, by = recommended_site(xs[idx], ys[idx], forces[idx])
-            if bx is not None:
-                boot_x.append(bx)
-                boot_y.append(by)
-    boot_x = np.array(boot_x)
-    boot_y = np.array(boot_y)
-    if len(boot_x) < 50:
+    boot_x, boot_y = bootstrap_recommended_sites(xs, ys, forces, n_boot=1000, seed=42)
+    bootstrap_spread = bootstrap_spread_95pct(boot_x, boot_y)
+    if bootstrap_spread is None:
         print(f"    SKIPPED: only {len(boot_x)}/1000 resamples produced a valid "
               f"site (too few effective samples per resample).")
-        bootstrap_spread = None
         bootstrap_ok = False
     else:
-        centroid_x, centroid_y = boot_x.mean(), boot_y.mean()
-        dists = np.hypot(boot_x - centroid_x, boot_y - centroid_y)
-        bootstrap_spread = float(np.percentile(dists, 95))
+        centroid_x, centroid_y = float(boot_x.mean()), float(boot_y.mean())
         print(f"    Valid resamples: {len(boot_x)}/1000")
         print(f"    Bootstrap centroid: ({centroid_x:.2f}, {centroid_y:.2f})")
         print(f"    95th percentile radius from centroid: {bootstrap_spread:.2f} m")
