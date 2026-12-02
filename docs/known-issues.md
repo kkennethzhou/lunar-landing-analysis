@@ -41,6 +41,8 @@ The committed 40-trial probe (`docs/roughness_comparison.json`, seed 42) is from
 
 OPEN-1 experiment results (500 trials, seed 42) are in [open1_experiment.md](open1_experiment.md) and `docs/open1/`. Peak force still does not track slope at `|r| ≥ 0.2`. Measuring failure at touchdown instead of spawn on the same nominal campaign yields `r=+0.268`. Leave this issue open until peak load meets the bar.
 
+A separate failure/tip-risk map (kernel regression of failure at touchdown, not peak force at spawn) lives under [failure_map/](failure_map/). That map and its bootstrap are new scientific output. They do **not** make the published force map pass `|r| ≥ 0.2` and do **not** close this issue.
+
 ## MINOR-2. Whole-domain tilt quoted as a slope
 
 `relief / width = 4.44 / 127` is about 2°. That is the end-to-end tilt of the patch. It is not a slope and it is not an average.

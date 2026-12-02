@@ -71,3 +71,42 @@ def recommended_site(xs, ys, values, **kwargs):
     masked = np.where(valid_mask, field, np.inf)
     iy, ix = np.unravel_index(np.argmin(masked), masked.shape)
     return xi[ix], yi[iy]
+
+
+def bootstrap_recommended_sites(xs, ys, values, n_boot=1000, seed=42, **kwargs):
+    """Resample trials with replacement and recompute recommended_site.
+
+    Returns (boot_x, boot_y) arrays of valid sites (length may be < n_boot
+    when a resample never reaches min_eff anywhere). Used by the force-map
+    validator and the failure/tip-risk map so both share one procedure.
+    """
+    xs = np.asarray(xs, dtype=float)
+    ys = np.asarray(ys, dtype=float)
+    values = np.asarray(values, dtype=float)
+    rng = np.random.default_rng(seed)
+    n = len(xs)
+    boot_x, boot_y = [], []
+    if n < 1:
+        return np.array([]), np.array([])
+    for _ in range(n_boot):
+        idx = rng.integers(0, n, n)
+        bx, by = recommended_site(xs[idx], ys[idx], values[idx], **kwargs)
+        if bx is not None:
+            boot_x.append(bx)
+            boot_y.append(by)
+    return np.asarray(boot_x, dtype=float), np.asarray(boot_y, dtype=float)
+
+
+def bootstrap_spread_95pct(boot_x, boot_y):
+    """95th-percentile radius of bootstrap sites from their centroid.
+
+    Returns None if fewer than 50 valid resamples exist (same gate as
+    validate_results.py).
+    """
+    boot_x = np.asarray(boot_x, dtype=float)
+    boot_y = np.asarray(boot_y, dtype=float)
+    if len(boot_x) < 50:
+        return None
+    centroid_x, centroid_y = float(boot_x.mean()), float(boot_y.mean())
+    dists = np.hypot(boot_x - centroid_x, boot_y - centroid_y)
+    return float(np.percentile(dists, 95))
