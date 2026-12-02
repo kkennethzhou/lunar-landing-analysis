@@ -196,6 +196,7 @@ def test_plot_failure_map_writes_png(tmp_path):
 
 @pytest.mark.slow
 def test_failure_map_smoke_does_not_touch_published(tmp_path):
+    """2-trial smoke cannot fill min_eff=5; it must still leave published artifacts alone."""
     before_summary = PUBLISHED_SUMMARY.read_bytes()
     before_figure = PUBLISHED_FIGURE.read_bytes()
     from lunar_lander.failure_map import main
@@ -216,4 +217,5 @@ def test_failure_map_smoke_does_not_touch_published(tmp_path):
     )
     assert PUBLISHED_SUMMARY.read_bytes() == before_summary
     assert PUBLISHED_FIGURE.read_bytes() == before_figure
-    assert (tmp_path / "fm" / "failure_tip_risk_zones.png").exists()
+    # Campaign CSV is written even when the kernel map is skipped.
+    assert (tmp_path / "fm" / "open1_smoke" / "nominal-remeasure" / "results.csv").exists()

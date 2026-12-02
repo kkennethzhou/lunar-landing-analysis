@@ -705,15 +705,28 @@ def main(argv=None):
             "or --trials N to run an isolated smoke campaign."
         )
 
-    run_failure_map(
-        csv_path,
-        docs_dir=args.docs_dir,
-        output_root=output_root,
-        metric=args.metric,
-        preset=args.preset,
-        n_boot=args.n_boot,
-        write_docs=not args.no_docs,
-    )
+    before_summary = PUBLISHED_SUMMARY.read_bytes() if PUBLISHED_SUMMARY.exists() else None
+    before_figure = PUBLISHED_FIGURE.read_bytes() if PUBLISHED_FIGURE.exists() else None
+    try:
+        run_failure_map(
+            csv_path,
+            docs_dir=args.docs_dir,
+            output_root=output_root,
+            metric=args.metric,
+            preset=args.preset,
+            n_boot=args.n_boot,
+            write_docs=not args.no_docs,
+        )
+    except RuntimeError as exc:
+        # Smoke campaigns (e.g. --trials 2) cannot reach min_eff=5 anywhere.
+        # Still prove published artifacts were left alone, then exit cleanly.
+        if "minimum effective sample" not in str(exc):
+            raise
+        _assert_published_untouched(before_summary, before_figure)
+        print(f"Site selection skipped (too few trials for kernel map): {exc}")
+        print("Published docs/summary_stats.json and "
+              "figures/optimal_landing_zones.png unchanged.")
+        print("Issue #3 stays open; force |r|=0.2 bar unchanged.")
 
 
 if __name__ == "__main__":
