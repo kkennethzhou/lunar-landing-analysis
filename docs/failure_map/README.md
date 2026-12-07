@@ -1,28 +1,33 @@
-# Failure / tip-risk landing-site map
+# Failure / tip-risk spatial stability check (post-v0.4.0 new campaign)
 
-Isolated follow-up to OPEN-1. Builds a Nadaraya-Watson map of **failure rate
-at touchdown**, not peak strut force at spawn. Does **not** close issue #3 and
-does **not** change the force–slope `|r| = 0.2` bar or overwrite the published
-force map.
+Isolated follow-up on the **new post-v0.4.0 campaign** (`25–102 m` spawn box,
+BLOCKING-3 physical DOF strut forces, 2-foot static settle detection,
+`mode="constant"` kernel boundaries), evaluated over the full `127 × 127 m`
+touchdown domain (`0` dropped points). Does **not** overwrite restored `v0.4.0`
+[`docs/summary_stats.json`](../summary_stats.json) or
+[`figures/optimal_landing_zones.png`](../../figures/optimal_landing_zones.png),
+and does **not** close issue #3.
 
-## Result (nominal-remeasure, 500 trials, seed 42)
+The 95% Beta-binomial UCB surface and Jaccard IoU metrics below are reported as
+a **spatial stability check**. Neither the raw argmin `(17.87, 67.01) m`
+nor the UCB argmin `(70.84, 75.31) m`
+is a recommended landing site (UCB bootstrap 95% spread is `42.9 m`,
+and 4-seed cross-seed Jaccard IoU is only ~0.10–0.11).
+
+## Result (new post-v0.4.0 nominal-remeasure, 500 trials, seed 42)
 
 | Quantity | Value |
 |---|---|
-| Recommended site (min local fail rate) | (15.00, 106.15) m |
-| Local failure rate at site | 0.0% |
-| Failed vs touchdown slope | r=+0.268, p=1.14e-09 |
-| Bootstrap 95% spread | 76.7 m |
-| Published force-map bootstrap spread | 55.0 m |
-| More stable than force map? | no |
-| Tip-only recommended site | (15.00, 106.15) m |
-| Tip-only bootstrap 95% spread | 73.8 m |
-
-The failure-based argmin sits near the domain edge with a zero local failure
-rate in this campaign, but the bootstrap centroid is far from that point and
-the 95% radius (76.7 m) is larger than the published force-map spread
-(55.0 m). Failure tracks
-touchdown slope; the coordinate itself does not stay put.
+| Raw min fail-rate argmin (diagnostic) | (17.87, 67.01) m (rate 0.0%) |
+| 95% UCB argmin (stability check only) | (70.84, 75.31) m (UCB 9.6%, n_eff=19.4) |
+| Dropped touchdowns | 0 / 500 |
+| Valid mask coverage | 41.9% |
+| Failed vs touchdown slope | r=+0.304, p=3.69e-12 |
+| Raw bootstrap 95% spread | 68.9 m |
+| UCB bootstrap 95% spread | 42.9 m |
+| Bootstrap Jaccard IoU | safe(<5%) 0.38 · hazard(>25%) 0.30 |
+| Cross-seed IoU (7,42,123,2026) | safe 0.10 · hazard 0.11 |
+| Historical v0.4.0 force-map spread (97 m box) | 55.0 m |
 
 Figure: [`failure_tip_risk_zones.png`](failure_tip_risk_zones.png). Digest: [`report.json`](report.json).
 
@@ -30,10 +35,9 @@ Figure: [`failure_tip_risk_zones.png`](failure_tip_risk_zones.png). Digest: [`re
 
 ```bash
 python -m lunar_lander.open1_campaigns --trials 500 --seed 42 \
-  --campaigns nominal-remeasure --output-root output/failure_map_src/open1
+  --campaigns nominal-remeasure --workers 4
 python -m lunar_lander.failure_map \
-  --csv output/failure_map_src/open1/nominal-remeasure/results.csv
-# or smoke: python -m lunar_lander.failure_map --trials 2 --seed 42
+  --csv output/open1/nominal-remeasure/results.csv
 ```
 
 Live outputs go under `output/failure_map/` (gitignored). Committed digests

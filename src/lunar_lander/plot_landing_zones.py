@@ -20,7 +20,16 @@ from matplotlib.patches import Circle
 
 from lunar_lander.paths import LANDING_ZONES_PNG as OUT_PATH
 from lunar_lander.paths import RESULTS_CSV as CSV_PATH
-from lunar_lander.site_selection import kernel_regression_field, recommended_site
+from lunar_lander.site_selection import (
+    DOMAIN_MAX,
+    DOMAIN_MIN,
+    KERNEL_RES,
+    MIN_EFFECTIVE_SAMPLES,
+    SIGMA_CELLS,
+    kernel_regression_field,
+    recommended_site,
+    smart_annotate_offset,
+)
 
 
 def main():
@@ -48,24 +57,15 @@ def main():
     uy = np.array([r["y"] for r in unsafe]) if unsafe else np.array([])
 
     # Kernel-regression safety field (safe points only)
-    # GRID_MARGIN=15 in run_monte_carlo.py confines spawns to [15, 112] on a
-    # 0-127 m terrain -> the analysis domain is 97x97 m, not the full
-    # 127x127 m terrain. Label this correctly rather than implying full
-    # coverage. Site-selection procedure (kernel_regression_field /
-    # recommended_site) lives in lunar_lander.site_selection, shared with
-    # validate_results.py so both scripts agree on what "recommended site"
-    # and "density confound" mean (docs/known-issues.md MINOR-1: they used
-    # to disagree, 98.58 m vs 11.72 m, because they compared against
-    # different things: a constant-force argmin here now, not a pure-density
-    # argmax, matching validate_results.py's definition).
-    GRID_RES = 200
-    x_min, x_max = 15.0, 112.0   # terrain spawn bounds (GRID_MARGIN to 127-GRID_MARGIN)
-    y_min, y_max = 15.0, 112.0
-    DOMAIN_SIDE_M = x_max - x_min   # 97 m
+    # GRID_MARGIN in run_monte_carlo.py / site_selection.py confines spawns to
+    # [DOMAIN_MIN, DOMAIN_MAX] on a 0-127 m terrain -> the analysis domain is
+    # DOMAIN_SIDE_M x DOMAIN_SIDE_M, not the full 127x127 m terrain.
+    GRID_RES = KERNEL_RES
+    x_min, x_max = DOMAIN_MIN, DOMAIN_MAX
+    y_min, y_max = DOMAIN_MIN, DOMAIN_MAX
+    DOMAIN_SIDE_M = x_max - x_min
     CELL_SIZE_M = (x_max - x_min) / (GRID_RES - 1)
-    SIGMA_CELLS = 8
     SIGMA_M = SIGMA_CELLS * CELL_SIZE_M
-    MIN_EFFECTIVE_SAMPLES = 5.0
 
     field_kwargs = dict(x_min=x_min, x_max=x_max, y_min=y_min, y_max=y_max,
                          res=GRID_RES, sigma_cells=SIGMA_CELLS,
@@ -146,13 +146,16 @@ def main():
                color="#ffe066", edgecolors="#ff9900",
                linewidths=1.0, zorder=6)
 
-    # Label
+    # Label (bounded inside plot area)
+    xytext, ann_ha, ann_va = smart_annotate_offset(opt_x, opt_y, x_min, x_max, y_min, y_max)
     ax.annotate(
-        f"* Recommended Landing Site (min local mean force)\n"
+        f"* Force-map argmin (not a validated site)\n"
         f"   ({opt_x:.1f} m, {opt_y:.1f} m)\n"
         f"   local mean {opt_local_force/1e3:.1f} kN · {len(cluster_pts)} pts in {cluster_radius:.0f} m",
         xy=(opt_x, opt_y),
-        xytext=(opt_x + 14, opt_y + 8),
+        xytext=xytext,
+        ha=ann_ha,
+        va=ann_va,
         fontsize=9.5, color="#ffe066",
         fontweight="bold",
         arrowprops=dict(arrowstyle="->", color="#ffe066", lw=1.4),

@@ -2,60 +2,183 @@
   "metric": "failed",
   "preset": "nominal",
   "n_trials": 500,
-  "n_failed": 95,
-  "n_tipped": 91,
-  "failure_rate_pct": 19.0,
-  "recommended_x_m": 15.0,
-  "recommended_y_m": 106.15075376884423,
-  "recommended_local_failure_rate": 0.0,
+  "n_dropped_points": 0,
+  "valid_mask_coverage_pct": 41.875,
+  "n_failed": 78,
+  "n_tipped": 78,
+  "failure_rate_pct": 15.6,
+  "recommended_x_m": 17.86934673366834,
+  "recommended_y_m": 67.01005025125627,
+  "recommended_local_failure_rate": 0.00033083054829778153,
+  "ucb_recommended_x_m": 70.8391959798995,
+  "ucb_recommended_y_m": 75.30653266331659,
+  "ucb_95_value": 0.09648090699431928,
+  "ucb_post_mean": 0.026709729151142187,
+  "ucb_effective_n": 19.43215643562558,
+  "zone_stability": {
+    "n_boot": 200,
+    "safe_thresh": 0.05,
+    "hazard_thresh": 0.25,
+    "safe_zone_coverage_pct": 6.1575,
+    "hazard_zone_coverage_pct": 4.85,
+    "safe_zone_iou_mean": 0.37931062006178956,
+    "safe_zone_iou_median": 0.370722105554922,
+    "safe_zone_iou_p05": 0.296912379180837,
+    "hazard_zone_iou_mean": 0.2959080503720849,
+    "hazard_zone_iou_median": 0.29322069907078474,
+    "hazard_zone_iou_p05": 0.19488588724177888,
+    "ucb_boot_n_valid": 200,
+    "ucb_boot_centroid_x_m": 68.33429648241207,
+    "ucb_boot_centroid_y_m": 69.31711055276382,
+    "ucb_boot_spread_95pct_m": 42.906124951208824
+  },
   "cluster_radius_m": 12.0,
-  "cluster_n_points": 9,
+  "cluster_n_points": 13,
   "cluster_failure_rate": 0.0,
   "sigma_cells": 8,
-  "sigma_m": 3.899497487437186,
-  "domain_min_m": 15.0,
-  "domain_max_m": 112.0,
-  "domain_side_m": 97.0,
+  "sigma_m": 5.105527638190955,
+  "domain_min_m": 0.0,
+  "domain_max_m": 127.0,
+  "domain_side_m": 127.0,
   "min_effective_samples": 5.0,
-  "density_confound_distance_m": 94.10567897949363,
-  "corr_failed_touchdown_slope_r": 0.26796057320291145,
-  "corr_failed_touchdown_slope_p": 1.1399032555276543e-09,
+  "density_confound_distance_m": 67.61511941590378,
+  "corr_failed_touchdown_slope_r": 0.3041187830890475,
+  "corr_failed_touchdown_slope_p": 3.690932529034512e-12,
   "failure_touchdown_signal_ok": true,
   "signal_r_threshold": 0.2,
   "bootstrap_n_resamples": 1000,
   "bootstrap_seed": 42,
   "bootstrap_n_valid": 1000,
-  "bootstrap_centroid_x_m": 39.93241206030151,
-  "bootstrap_centroid_y_m": 60.41695979899498,
-  "bootstrap_spread_95pct_m": 76.72516912847708,
+  "bootstrap_centroid_x_m": 39.85566331658291,
+  "bootstrap_centroid_y_m": 65.81854773869347,
+  "bootstrap_spread_95pct_m": 68.86568665841229,
+  "ucb_bootstrap_spread_95pct_m": 42.906124951208824,
   "published_force_bootstrap_spread_95pct_m": 54.95928977785042,
   "published_force_domain_side_m": 97.0,
   "failure_map_more_stable_than_force_map": false,
-  "bootstrap_spread_ratio_vs_force": 1.3960364014638103,
+  "bootstrap_spread_ratio_vs_force": 1.2530308695176477,
   "issue_3_status": "open \u2014 peak-force |r|>=0.2 bar unchanged; this map is failure-based",
-  "source_csv": "output/failure_map_src/open1/nominal-remeasure/results.csv",
+  "campaign_label": "post-v0.4.0 new campaign (BLOCKING-3 + 25-102 m spawn box + 2-foot settle + constant KDE)",
+  "published_baseline_version": "v0.4.0",
+  "source_csv": "output/open1/nominal-remeasure/results.csv",
   "figure_path": "docs/failure_map/failure_tip_risk_zones.png",
+  "cross_seed_stability": {
+    "seeds": [
+      7,
+      42,
+      123,
+      2026
+    ],
+    "safe_thresh": 0.05,
+    "hazard_thresh": 0.25,
+    "safe_zone_iou_mean": 0.09516083916354316,
+    "safe_zone_iou_min": 0.029521352823158497,
+    "safe_zone_iou_max": 0.1753528773072747,
+    "hazard_zone_iou_mean": 0.11124070529010144,
+    "hazard_zone_iou_min": 0.03591470258136925,
+    "hazard_zone_iou_max": 0.19099099099099098,
+    "raw_sites": {
+      "7": [
+        93.17587939698493,
+        108.49246231155779
+      ],
+      "42": [
+        17.86934673366834,
+        67.01005025125627
+      ],
+      "123": [
+        51.69346733668342,
+        27.44221105527638
+      ],
+      "2026": [
+        68.92462311557789,
+        114.87437185929647
+      ]
+    },
+    "ucb_sites": {
+      "7": [
+        66.37185929648241,
+        59.35175879396985
+      ],
+      "42": [
+        70.8391959798995,
+        75.30653266331659
+      ],
+      "123": [
+        35.10050251256281,
+        38.92964824120603
+      ],
+      "2026": [
+        42.75879396984924,
+        28.71859296482412
+      ]
+    },
+    "raw_site_spread_max_m": 52.38343704808112,
+    "ucb_site_spread_max_m": 30.05008702539953,
+    "pairwise": [
+      {
+        "seed_a": 7,
+        "seed_b": 42,
+        "safe_zone_iou": 0.03254437869822485,
+        "hazard_zone_iou": 0.19099099099099098
+      },
+      {
+        "seed_a": 7,
+        "seed_b": 123,
+        "safe_zone_iou": 0.08452681830946364,
+        "hazard_zone_iou": 0.1550668782588982
+      },
+      {
+        "seed_a": 7,
+        "seed_b": 2026,
+        "safe_zone_iou": 0.029521352823158497,
+        "hazard_zone_iou": 0.03591470258136925
+      },
+      {
+        "seed_a": 42,
+        "seed_b": 123,
+        "safe_zone_iou": 0.12745098039215685,
+        "hazard_zone_iou": 0.10299340436326737
+      },
+      {
+        "seed_a": 42,
+        "seed_b": 2026,
+        "safe_zone_iou": 0.1753528773072747,
+        "hazard_zone_iou": 0.04202586206896552
+      },
+      {
+        "seed_a": 123,
+        "seed_b": 2026,
+        "safe_zone_iou": 0.12156862745098039,
+        "hazard_zone_iou": 0.1404523934771173
+      }
+    ]
+  },
   "published_docs_summary_stats_sha256": "b64a8876b1223e38bd447672235822be5270d5fe8c3477dde26ddae0d09d7eb9",
   "published_figures_optimal_landing_zones_sha256": "84c5021a386da70592e85ef131d3579728a5c77a599b39dc0097527472ccf62d",
+  "published_v0_4_0_matches_on_disk": true,
   "published_artifacts_unchanged": true,
   "tipped_metric": {
-    "recommended_x_m": 15.0,
-    "recommended_y_m": 106.15075376884423,
-    "recommended_local_failure_rate": 0.0,
-    "bootstrap_spread_95pct_m": 73.77205137714682,
-    "corr_failed_touchdown_slope_r": 0.2752176163840082,
+    "recommended_x_m": 17.86934673366834,
+    "recommended_y_m": 67.01005025125627,
+    "recommended_local_failure_rate": 0.00033083054829778153,
+    "ucb_recommended_x_m": 70.8391959798995,
+    "ucb_recommended_y_m": 75.30653266331659,
+    "ucb_95_value": 0.09648090699431928,
+    "bootstrap_spread_95pct_m": 68.86568665841229,
+    "corr_failed_touchdown_slope_r": 0.3041187830890475,
     "failure_map_more_stable_than_force_map": false
   },
   "scientific_summary": {
-    "map": "Nadaraya-Watson local mean of binary failure at touchdown_x/y (not peak force at spawn). Same kernel, domain, and bootstrap procedure as the published force map.",
-    "recommended_site": "(15.00, 106.15) m with local failure rate 0.0%.",
-    "bootstrap": "95% spread 76.7 m inside the 97 m window versus published force-map 55.0 m (1.40x). Not more stable than the force map under bootstrap.",
-    "terrain_signal": "Failed vs touchdown slope r=+0.268 (OPEN-1 HIT). Force |r|>=0.2 bar unchanged.",
-    "issue_3": "Issue #3 stays open. This map does not make the published force map pass |r|>=0.2."
+    "map": "Spatial stability check on the new post-v0.4.0 campaign (BLOCKING-3 strut forces, 25-102 m spawn box, 2-foot settle, constant boundary mode). Kernel regression of binary failure at touchdown_x/y over [0, 127] m (0 dropped points) + Beta-binomial 95% UCB ranking.",
+    "stability_diagnostic_argmin": "Raw argmin (17.87, 67.01) m and 95% UCB argmin (70.84, 75.31) m (UCB=9.6%, n_eff=19.4) are reported solely to test spatial stability \u2014 neither is a recommended landing site.",
+    "bootstrap": "New-campaign raw 95% spread 68.9 m vs historical v0.4.0 force-map spread 55.0 m (97 m box); UCB 95% spread 42.9 m; safe-zone (<5%) bootstrap IoU 0.38, hazard-zone (>25%) IoU 0.30.",
+    "terrain_signal": "Failed vs touchdown slope r=+0.304 (OPEN-1 HIT on the new campaign). Force |r|>=0.2 bar unchanged.",
+    "issue_3": "Issue #3 stays open. Published v0.4.0 summary_stats.json and force map remain untouched, and neither map certifies a landing coordinate."
   },
   "how_to_reproduce": {
-    "campaign": "python -m lunar_lander.open1_campaigns --trials 500 --seed 42 --campaigns nominal-remeasure --output-root output/failure_map_src/open1",
-    "map": "python -m lunar_lander.failure_map --csv output/failure_map_src/open1/nominal-remeasure/results.csv",
+    "campaign": "python -m lunar_lander.open1_campaigns --trials 500 --seed 42 --campaigns nominal-remeasure --output-root output/open1 --workers 4",
+    "map": "python -m lunar_lander.failure_map --csv output/open1/nominal-remeasure/results.csv",
     "smoke": "python -m lunar_lander.failure_map --trials 2 --seed 42"
   }
 }

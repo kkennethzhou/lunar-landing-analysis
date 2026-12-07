@@ -136,11 +136,17 @@ PRESETS = {
     # Nominal scales are exactly 1, so the shipped terrain is unchanged.
     "harsh": {"crater_scale": 3.0, "ridge_scale": 2.0},
 }
+PRESET_CHOICES = tuple(sorted(PRESETS)) + ("lunar_sfd",)
+
 
 def make_heightmap(preset: str = "nominal", n: int = GRID) -> np.ndarray:
     """Elevation grid with its minimum shifted to z=0."""
+    if preset == "lunar_sfd":
+        from lunar_lander.dem_loader import make_lunar_sfd_dem
+
+        return make_lunar_sfd_dem(n=n, spacing_m=SPACING, seed=42)
     if preset not in PRESETS:
-        raise ValueError(f"unknown preset {preset!r}; expected one of {sorted(PRESETS)}")
+        raise ValueError(f"unknown preset {preset!r}; expected one of {list(PRESET_CHOICES)}")
     h = layered_noise(n, **PRESETS[preset])
     return h - h.min()
 
@@ -174,26 +180,51 @@ def _subtree_ids(model, root_id):
                 break
     return sorted(set(ids))
 
-def write_world(preset: str = "nominal", output_dir=None) -> dict:
-    """Write the OBJ, the heightfield PNG, and the MJCF.
+def write_world(
+    preset: str = "nominal",
+    output_dir=None,
+    *,
+    dem_path=None,
+    hfield_format: str | None = None,
+    engine_collision: bool = False,
+    enable_rcs: bool = False,
+    leg_mode: str = "spring",
+) -> dict:
+    """Write the OBJ, heightfield asset (PNG or float32 binary), and MJCF.
 
     output_dir defaults to the package output directory. Pass another
-    directory to leave the nominal world in place.
+    directory when writing custom DEMs, float32 heightfields, or variants.
     """
+    if leg_mode not in ("spring", "honeycomb"):
+        raise ValueError(f"unknown leg_mode {leg_mode!r}; expected 'spring' or 'honeycomb'")
+    if dem_path is not None and output_dir is None:
+        raise ValueError("dem_path requires an isolated output_dir")
+    fmt = hfield_format if hfield_format is not None else ("float32" if dem_path is not None else "png")
+    if fmt not in ("png", "float32"):
+        raise ValueError(f"unknown hfield_format {fmt!r}; expected 'png' or 'float32'")
+
     if output_dir is None:
         xml_path = XML_PATH
         obj_path = OBJ_PATH
-        png_path = HEIGHTFIELD_PATH
+        mesh = HEIGHTFIELD_PATH.parent
+        hf_path = HEIGHTFIELD_PATH if fmt == "png" else (mesh / "lunar_heightfield.bin")
     else:
         out = Path(output_dir)
         mesh = out / "physics_mesh"
         mesh.mkdir(parents=True, exist_ok=True)
         xml_path = out / "lunar_world.xml"
         obj_path = mesh / "lunar_surface.obj"
-        png_path = mesh / "lunar_heightfield.png"
+        hf_path = mesh / ("lunar_heightfield.png" if fmt == "png" else "lunar_heightfield.bin")
 
-    print(f"Generating heightmap ({preset}) …")
-    H = make_heightmap(preset)
+    dem_meta = None
+    if dem_path is not None:
+        from lunar_lander.dem_loader import load_dem
+
+        print(f"Loading external DEM ({dem_path}) …")
+        H, dem_meta = load_dem(dem_path, target_size=GRID, spacing_m=SPACING)
+    else:
+        print(f"Generating heightmap ({preset}) …")
+        H = make_heightmap(preset)
     relief_m = float(H.max() - H.min())
     slope_deg = slope_degrees(H)
     slope_mean = float(slope_deg.mean())
@@ -218,21 +249,21 @@ def write_world(preset: str = "nominal", output_dir=None) -> dict:
     size_mb = obj_path.stat().st_size / 1e6
     print(f"  Saved: {obj_path}  ({size_mb:.1f} MB)")
 
-    # 2b. Heightfield PNG for collision
-    # MuJoCo's type="mesh" geoms collide against the mesh's CONVEX HULL, not
-    # the true (concave) surface: verified empirically: inside a crater, the
-    # physics contact solver placed the surface ~0.5 m above the actual mesh
-    # vertex height there. That silently invalidates any local-terrain-slope
-    # correlation (Phase 4), since the collision surface doesn't match the
-    # generated terrain wherever it's concave. type="hfield" gives MuJoCo's
-    # native, exact (non-convex) heightfield collision, which is the correct
-    # primitive for terrain generated from a heightmap in the first place.
-    # The OBJ mesh is still written above (visual reference / triangle-count
-    # provenance); the PNG below drives actual collision + rendering.
+    if fmt == "float32":
+        from lunar_lander.dem_loader import write_heightfield_bin
 
-    print("Writing heightfield PNG …")
-    write_heightfield_png(png_path, H)
-    print(f"  Saved: {png_path}")
+        print("Writing binary float32 heightfield …")
+        write_heightfield_bin(hf_path, H)
+        hf_asset_file = "lunar_heightfield.bin"
+        hfield_levels = None
+        hfield_quantization_m = 0.0
+    else:
+        print("Writing heightfield PNG …")
+        write_heightfield_png(hf_path, H)
+        hf_asset_file = "lunar_heightfield.png"
+        hfield_levels = 256
+        hfield_quantization_m = float(relief_m / 255.0) if relief_m > 0 else 0.0
+    print(f"  Saved: {hf_path}")
 
     HFIELD_HALF_X = (GRID - 1) * SPACING / 2.0
     HFIELD_HALF_Y = (GRID - 1) * SPACING / 2.0
@@ -305,6 +336,24 @@ def write_world(preset: str = "nominal", output_dir=None) -> dict:
     # 320 N/m ship in the first place.
     LEG_STIFFNESS = 3000   # N/m
     LEG_DAMPING   = 1200   # N·s/m
+    joint_stiffness = 0 if leg_mode == "honeycomb" else LEG_STIFFNESS
+    joint_damping = 200 if leg_mode == "honeycomb" else LEG_DAMPING
+    engine_con = 1 if engine_collision else 0
+    com_site_xml = (
+        '\n          <site name="com_site" pos="0 0 0" size="0.05"/>'
+        if enable_rcs
+        else ""
+    )
+    rcs_actuators_xml = (
+        """
+        <motor name="rcs_fx" site="com_site" gear="1 0 0 0 0 0" ctrlrange="-800 800" ctrllimited="true"/>
+        <motor name="rcs_fy" site="com_site" gear="0 1 0 0 0 0" ctrlrange="-800 800" ctrllimited="true"/>
+        <motor name="rcs_tx" site="com_site" gear="0 0 0 1 0 0" ctrlrange="-600 600" ctrllimited="true"/>
+        <motor name="rcs_ty" site="com_site" gear="0 0 0 0 1 0" ctrlrange="-600 600" ctrllimited="true"/>
+        <motor name="rcs_tz" site="com_site" gear="0 0 0 0 0 1" ctrlrange="-600 600" ctrllimited="true"/>"""
+        if enable_rcs
+        else ""
+    )
 
     xml = f"""<mujoco model="lunar_world">
 
@@ -314,7 +363,7 @@ def write_world(preset: str = "nominal", output_dir=None) -> dict:
 
       <asset>
         <mesh name="lunar_surface_mesh" file="lunar_surface.obj" scale="1 1 1"/>
-        <hfield name="terrain_hf" file="lunar_heightfield.png"
+        <hfield name="terrain_hf" file="{hf_asset_file}"
                 size="{HFIELD_HALF_X:.2f} {HFIELD_HALF_Y:.2f} {HFIELD_ELEV_Z:.4f} {HFIELD_BASE_Z:.2f}"/>
         <texture name="moon_tex" type="2d" builtin="checker"
                  rgb1="0.55 0.55 0.55" rgb2="0.40 0.40 0.40"
@@ -363,16 +412,16 @@ def write_world(preset: str = "nominal", output_dir=None) -> dict:
                 contype="1" conaffinity="1"
                 mass="{BUS_MASS:.1f}" group="1"/>
 
-          <!-- Engine bell (visual only) -->
+          <!-- Engine bell -->
           <geom name="engine" type="cylinder" size="0.25 0.35" pos="0 0 -0.95"
-                material="lander_mat" contype="0" conaffinity="0" mass="{ENGINE_MASS:.1f}" group="1"/>
+                material="lander_mat" contype="{engine_con}" conaffinity="{engine_con}" mass="{ENGINE_MASS:.1f}" group="1"/>
 
           <!-- Fuel tank dome -->
           <geom name="tank" type="sphere" size="0.5" pos="0 0 0.7"
                 material="lander_mat" contype="0" conaffinity="0" mass="{TANK_MASS:.1f}" group="1"/>
 
           <!-- Descent engine thrust site: force applied along body -z -->
-          <site name="engine_site" pos="0 0 -0.95" size="0.05"/>
+          <site name="engine_site" pos="0 0 -0.95" size="0.05"/>{com_site_xml}
 
           <!-- 4 landing legs -->
           <!-- Each leg: upper strut (rigid) + lower footpad (slide joint with
@@ -381,7 +430,7 @@ def write_world(preset: str = "nominal", output_dir=None) -> dict:
           <!-- Leg 1 - +X +Y corner -->
           <body name="leg1_upper" pos="1.1 1.1 -0.6">
             <joint name="leg1_slide" type="slide" axis="0 0 1"
-                   range="0 0.8" stiffness="{LEG_STIFFNESS}" damping="{LEG_DAMPING}"/>
+                   range="0 0.8" stiffness="{joint_stiffness}" damping="{joint_damping}"/>
             <geom name="leg1_strut" type="capsule"
                   fromto="0 0 0  0.9 0.9 -1.4" size="0.06"
                   material="leg_mat" mass="{STRUT_MASS:.1f}" group="1"/>
@@ -398,7 +447,7 @@ def write_world(preset: str = "nominal", output_dir=None) -> dict:
           <!-- Leg 2 - -X +Y corner -->
           <body name="leg2_upper" pos="-1.1 1.1 -0.6">
             <joint name="leg2_slide" type="slide" axis="0 0 1"
-                   range="0 0.8" stiffness="{LEG_STIFFNESS}" damping="{LEG_DAMPING}"/>
+                   range="0 0.8" stiffness="{joint_stiffness}" damping="{joint_damping}"/>
             <geom name="leg2_strut" type="capsule"
                   fromto="0 0 0  -0.9 0.9 -1.4" size="0.06"
                   material="leg_mat" mass="{STRUT_MASS:.1f}" group="1"/>
@@ -415,7 +464,7 @@ def write_world(preset: str = "nominal", output_dir=None) -> dict:
           <!-- Leg 3 - -X -Y corner -->
           <body name="leg3_upper" pos="-1.1 -1.1 -0.6">
             <joint name="leg3_slide" type="slide" axis="0 0 1"
-                   range="0 0.8" stiffness="{LEG_STIFFNESS}" damping="{LEG_DAMPING}"/>
+                   range="0 0.8" stiffness="{joint_stiffness}" damping="{joint_damping}"/>
             <geom name="leg3_strut" type="capsule"
                   fromto="0 0 0  -0.9 -0.9 -1.4" size="0.06"
                   material="leg_mat" mass="{STRUT_MASS:.1f}" group="1"/>
@@ -432,7 +481,7 @@ def write_world(preset: str = "nominal", output_dir=None) -> dict:
           <!-- Leg 4 - +X -Y corner -->
           <body name="leg4_upper" pos="1.1 -1.1 -0.6">
             <joint name="leg4_slide" type="slide" axis="0 0 1"
-                   range="0 0.8" stiffness="{LEG_STIFFNESS}" damping="{LEG_DAMPING}"/>
+                   range="0 0.8" stiffness="{joint_stiffness}" damping="{joint_damping}"/>
             <geom name="leg4_strut" type="capsule"
                   fromto="0 0 0  0.9 -0.9 -1.4" size="0.06"
                   material="leg_mat" mass="{STRUT_MASS:.1f}" group="1"/>
@@ -453,7 +502,7 @@ def write_world(preset: str = "nominal", output_dir=None) -> dict:
 
       <actuator>
         <motor name="descent_engine" site="engine_site" gear="0 0 1 0 0 0"
-               ctrlrange="0 {ENGINE_MAX_THRUST:.0f}" ctrllimited="true"/>
+               ctrlrange="0 {ENGINE_MAX_THRUST:.0f}" ctrllimited="true"/>{rcs_actuators_xml}
       </actuator>
 
       <!-- Sensors for telemetry -->
@@ -494,9 +543,6 @@ def write_world(preset: str = "nominal", output_dir=None) -> dict:
     )
     print("   Mass assertion passed: lander subtree mass == 1000.000 kg")
 
-    # 8-bit PNG: pixel 0 maps to z=0 and pixel 255 maps to the relief.
-    hfield_quantization_m = float(relief_m / 255.0) if relief_m > 0 else 0.0
-
     # 5. Summary
 
     total_verts = GRID * GRID
@@ -509,11 +555,14 @@ def write_world(preset: str = "nominal", output_dir=None) -> dict:
     print(f"  spawn: ({cx:.1f}, {cy:.1f}, {lander_z:.1f}) m")
     print(f"  lander mass: {total_mass:.3f} kg")
     print("  gravity: -1.62 m/s^2")
-    print(f"  leg stiffness: {LEG_STIFFNESS} N/m, damping: {LEG_DAMPING} N s/m")
+    print(f"  leg stiffness: {joint_stiffness} N/m, damping: {joint_damping} N s/m ({leg_mode})")
     print(f"  engine max thrust: {ENGINE_MAX_THRUST:.0f} N")
     print(f"  OBJ: {obj_path}")
     print(f"  MJCF: {xml_path}")
-    print(f"  heightfield PNG: 256 levels ({hfield_quantization_m * 100:.2f} cm per level)")
+    if fmt == "float32":
+        print("  heightfield binary: float32 (unquantized)")
+    else:
+        print(f"  heightfield PNG: 256 levels ({hfield_quantization_m * 100:.2f} cm per level)")
 
     # 6. Terrain stats for downstream scripts (summary_stats.json)
 
@@ -535,27 +584,53 @@ def write_world(preset: str = "nominal", output_dir=None) -> dict:
         leg_stiffness_Npm=LEG_STIFFNESS,
         leg_damping_Nspm=LEG_DAMPING,
         engine_max_thrust_N=ENGINE_MAX_THRUST,
-        hfield_levels=256,
+        hfield_levels=hfield_levels,
         hfield_quantization_m=hfield_quantization_m,
-        preset=preset,
+        hfield_format=fmt,
+        engine_collision=bool(engine_collision),
+        enable_rcs=bool(enable_rcs),
+        leg_mode=leg_mode,
+        preset="custom_dem" if dem_path is not None else preset,
     )
+    if dem_meta is not None:
+        TERRAIN_STATS["dem_meta"] = dem_meta
     return TERRAIN_STATS
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Write the lunar MuJoCo world")
-    parser.add_argument("--preset", default="nominal", choices=sorted(PRESETS))
+    parser.add_argument("--preset", default="nominal", choices=PRESET_CHOICES)
     parser.add_argument(
         "--output-dir",
         default=None,
-        help="write XML and meshes here (required for any preset other than nominal)",
+        help="write XML and meshes here (required for non-nominal presets, DEMs, or float32)",
+    )
+    parser.add_argument("--dem", type=Path, default=None, help="external DEM path (.npy/.asc/.tif/.img)")
+    parser.add_argument(
+        "--hfield-format",
+        choices=("png", "float32"),
+        default=None,
+        help="heightfield encoding (default: png for procedural presets, float32 for --dem)",
     )
     args = parser.parse_args(argv)
-    if args.preset != "nominal" and args.output_dir is None:
+    if (
+        (args.preset != "nominal" or args.dem is not None or args.hfield_format == "float32")
+        and args.output_dir is None
+    ):
         parser.error(
-            "a non-nominal preset would replace the nominal world; pass --output-dir"
+            "a non-nominal preset, DEM, or float32 heightfield would replace the nominal world; pass --output-dir"
         )
-    stats = write_world(args.preset, args.output_dir)
-    if args.preset == "nominal" and args.output_dir is None:
+    stats = write_world(
+        args.preset,
+        args.output_dir,
+        dem_path=args.dem,
+        hfield_format=args.hfield_format,
+    )
+    if (
+        args.preset == "nominal"
+        and args.dem is None
+        and args.hfield_format in (None, "png")
+        and args.output_dir is None
+    ):
         import json
         with open(TERRAIN_STATS_PATH, "w") as f:
             json.dump(stats, f, indent=2)
