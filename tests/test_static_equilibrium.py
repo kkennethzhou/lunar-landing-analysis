@@ -205,6 +205,43 @@ def test_damping_ratio_is_near_critical():
         f"{0.7 * 2 * math.sqrt(k * LANDER_MASS_KG / N_LEGS):.0f} N*s/m."
     )
 
+def test_strut_force_excludes_contact_and_lower_stop():
+    """Strut load equals spring+damper plus upper-stop limit, excluding contact and lower-stop tension."""
+    from lunar_lander.run_monte_carlo import get_strut_forces
+
+    model = _require_model()
+    data = mujoco.MjData(model)
+    dof_adrs = {
+        name: model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)]
+        for name in LEG_JOINTS
+    }
+    jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, "leg1_slide")
+    adr = model.jnt_dofadr[jid]
+    qa = model.jnt_qposadr[jid]
+
+    mujoco.mj_resetData(model, data)
+    data.qpos[qa] = 0.5
+    data.qvel[adr] = 1.0
+    mujoco.mj_forward(model, data)
+    assert get_strut_forces(model, data, dof_adrs)["leg1_slide"] == pytest.approx(
+        3000.0 * 0.5 + 1200.0 * 1.0, rel=1e-6
+    )
+
+    mujoco.mj_resetData(model, data)
+    data.qpos[qa] = 0.81
+    data.qvel[adr] = 2.0
+    mujoco.mj_forward(model, data)
+    assert get_strut_forces(model, data, dof_adrs)["leg1_slide"] > abs(
+        float(data.qfrc_passive[adr])
+    )
+
+    mujoco.mj_resetData(model, data)
+    data.qpos[qa] = -0.01
+    data.qvel[adr] = -2.0
+    mujoco.mj_forward(model, data)
+    assert get_strut_forces(model, data, dof_adrs)["leg1_slide"] == 0.0
+
+
 # Settling behaviour
 
 def _terrain_z_at(model, data, x, y):
@@ -302,7 +339,7 @@ def test_lander_settles_at_rest_with_engine_off():
     # vehicle comes to rest, and the feet collectively bear the full static
     # weight (the direct BLOCKING-2 regression: with thrust cut, gravity
     # alone must be balanced by ground contact, not partly by the engine).
-    from lunar_lander.run_monte_carlo import get_contact_forces
+    from lunar_lander.run_monte_carlo import get_contact_forces, get_strut_forces
 
     for name in LEG_JOINTS:
         jid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)
@@ -319,7 +356,60 @@ def test_lander_settles_at_rest_with_engine_off():
         f"(= full static weight, engine off)."
     )
 
+    dof_adrs = {
+        name: model.jnt_dofadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)]
+        for name in LEG_JOINTS
+    }
+    total_strut_force = sum(get_strut_forces(model, data, dof_adrs).values())
+    expected_sprung = 840.0 * LUNAR_GRAVITY  # 1360.8 N (bus+engine+tank above slide joints)
+    assert total_strut_force == pytest.approx(expected_sprung, rel=0.05), (
+        f"Struts carry {total_strut_force:.0f} N total; expected ~{expected_sprung:.0f} N "
+        f"(= sprung mass weight, engine off)."
+    )
+
     assert abs(data.qvel[2]) < 0.02, "Lander never came to rest vertically"
+
+
+@pytest.mark.slow
+def test_strut_force_invariant_to_contact_solref():
+    """Reported peak strut force must not track contact-solver solref when legs do not bottom out."""
+    from lunar_lander.run_monte_carlo import FOOT_GEOMS, run_trial
+
+    base_model = _require_model()
+    base_data = mujoco.MjData(base_model)
+    mujoco.mj_resetData(base_model, base_data)
+    mujoco.mj_forward(base_model, base_data)
+    foot_gids = {
+        n: mujoco.mj_name2id(base_model, mujoco.mjtObj.mjOBJ_GEOM, n)
+        for n in FOOT_GEOMS
+    }
+    base_xy = base_data.qpos[0:2].copy()
+    foot_offsets = [
+        (
+            float(base_data.geom_xpos[gid, 0] - base_xy[0]),
+            float(base_data.geom_xpos[gid, 1] - base_xy[1]),
+        )
+        for gid in foot_gids.values()
+    ]
+    spawn_x, spawn_y, _ = _find_flat_spawn_xy(base_model, base_data, foot_offsets)
+
+    results = []
+    for tc in (0.005, 0.05):
+        m = _require_model()
+        for gname in (*FOOT_GEOMS, "ground_col"):
+            gid = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, gname)
+            m.geom_solref[gid, 0] = tc
+        d = mujoco.MjData(m)
+        res = run_trial(m, d, spawn_x, spawn_y, vx=0.0, vy=0.0, touchdown_vz_target=1.5)
+        assert res["outcome"] == "landed"
+        assert res["peak_stroke_m"] < STROKE_LIMIT_M
+        assert res["peak_strut_force_N"] < 8000.0
+        results.append(res)
+
+    contacts = [r["peak_contact_force_N"] for r in results]
+    struts = [r["peak_strut_force_N"] for r in results]
+    assert max(contacts) / min(contacts) > 2.5
+    assert max(struts) / min(struts) < 1.20
 
 # Terrain collision
 

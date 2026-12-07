@@ -87,3 +87,34 @@ def spawn_touchdown_offset_m(row: dict) -> float:
         return float("nan")
     return float(np.hypot(float(row["touchdown_x"]) - float(row["x"]),
                           float(row["touchdown_y"]) - float(row["y"])))
+
+
+def touchdown_in_world(row: dict, domain_max: float = 127.0) -> bool:
+    """Return True if touchdown XY lies within [0, domain_max]^2."""
+    if not row_has_touchdown(row):
+        return True
+    tx, ty = touchdown_xy(row)
+    return 0.0 <= tx <= domain_max and 0.0 <= ty <= domain_max
+
+
+def upslope_velocity(
+    H: np.ndarray,
+    row: dict,
+    spacing: float = 1.0,
+    grad_xy: tuple[np.ndarray, np.ndarray] | None = None,
+) -> float:
+    """Dot product of horizontal touchdown velocity with terrain gradient.
+
+    Positive values indicate drifting upslope; negative values indicate
+    drifting downslope. Uses ``touchdown_vx/vy`` when present, else ``vx/vy``.
+    """
+    if grad_xy is None:
+        gy, gx = np.gradient(H, spacing)
+    else:
+        gx, gy = grad_xy
+    tx, ty = touchdown_xy(row) if row_has_touchdown(row) else (float(row["x"]), float(row["y"]))
+    if row.get("touchdown_vx") not in ("", None):
+        vx, vy = float(row["touchdown_vx"]), float(row["touchdown_vy"])
+    else:
+        vx, vy = float(row["vx"]), float(row["vy"])
+    return float(vx * sample_grid(gx, tx, ty) + vy * sample_grid(gy, tx, ty))

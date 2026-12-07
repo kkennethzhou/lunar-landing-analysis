@@ -30,6 +30,15 @@ from lunar_lander.validate_results import load_rows, run_validation
 DEFAULT_ROOT = PROJECT_ROOT / "output" / "open1"
 PUBLISHED_SUMMARY = PROJECT_ROOT / "docs" / "summary_stats.json"
 PUBLISHED_FIGURE = PROJECT_ROOT / "figures" / "optimal_landing_zones.png"
+PUBLISHED_V040_SUMMARY_SHA256 = (
+    "b64a8876b1223e38bd447672235822be5270d5fe8c3477dde26ddae0d09d7eb9"
+)
+PUBLISHED_V040_FIGURE_SHA256 = (
+    "84c5021a386da70592e85ef131d3579728a5c77a599b39dc0097527472ccf62d"
+)
+CAMPAIGN_LABEL = (
+    "post-v0.4.0 new campaign (BLOCKING-3 + 25-102 m spawn box + 2-foot settle + constant KDE)"
+)
 
 
 def _assert_published_untouched(before_summary: bytes | None, before_figure: bytes | None):
@@ -49,6 +58,7 @@ def run_one_campaign(
     n_trials: int,
     seed: int,
     zero_drift: bool,
+    workers: int = 1,
 ) -> dict:
     camp_dir = root / name
     if camp_dir.exists():
@@ -68,6 +78,8 @@ def run_one_campaign(
         csv_path=csv_path,
         record_summary=False,
         zero_horizontal_velocity=zero_drift,
+        workers=workers,
+        xml_path=xml_path,
     )
     rows = load_rows(csv_path)
     _code, stats = run_validation(
@@ -114,6 +126,7 @@ def run_open1(
     n_trials: int = 500,
     seed: int = 42,
     campaigns: list[str] | None = None,
+    workers: int = 1,
 ) -> dict:
     root = Path(root) if root is not None else DEFAULT_ROOT
     root.mkdir(parents=True, exist_ok=True)
@@ -133,19 +146,23 @@ def run_open1(
         if name not in specs:
             raise ValueError(f"unknown campaign {name!r}; expected one of {sorted(specs)}")
         results[name] = run_one_campaign(
-            name, root, n_trials=n_trials, seed=seed, **specs[name]
+            name, root, n_trials=n_trials, seed=seed, workers=workers, **specs[name]
         )
         _assert_published_untouched(before_summary, before_figure)
 
     any_hit = any(r["open1_signal_ok"] for r in results.values())
     report = {
         "design": "OPEN-1 approved experimental plan (issue #3)",
+        "campaign_label": CAMPAIGN_LABEL,
+        "published_baseline_version": "v0.4.0",
         "n_trials": n_trials,
         "seed": seed,
         "output_root": str(root),
         "adjacent_foot_spacing_m": 4.0,
         "signal_r_threshold": 0.2,
         "published_artifacts_unchanged": True,
+        "published_docs_summary_stats_sha256": PUBLISHED_V040_SUMMARY_SHA256,
+        "published_figures_optimal_landing_zones_sha256": PUBLISHED_V040_FIGURE_SHA256,
         "open1_any_condition_hit": any_hit,
         "verdict": (
             "HIT: at least one documented condition reached |r| >= 0.2"
@@ -192,6 +209,12 @@ def main(argv=None):
         default="nominal-remeasure,harsh,low-drift",
         help="comma-separated campaign names",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="number of worker processes per campaign (default: 1; 0 uses all CPUs)",
+    )
     args = parser.parse_args(argv)
 
     if args.output_root is not None:
@@ -202,7 +225,13 @@ def main(argv=None):
         root = DEFAULT_ROOT
 
     names = [c.strip() for c in args.campaigns.split(",") if c.strip()]
-    return run_open1(root=root, n_trials=args.trials, seed=args.seed, campaigns=names)
+    return run_open1(
+        root=root,
+        n_trials=args.trials,
+        seed=args.seed,
+        campaigns=names,
+        workers=args.workers,
+    )
 
 
 if __name__ == "__main__":

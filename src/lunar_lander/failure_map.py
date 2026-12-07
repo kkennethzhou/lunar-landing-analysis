@@ -3,12 +3,14 @@
 The published safety map (figures/optimal_landing_zones.png) is a kernel
 regression of peak strut force on *spawn* coordinates of safe landings.
 OPEN-1 showed that peak force still does not track slope at |r| >= 0.2, while
-failure versus slope *at touchdown* does (nominal-remeasure r=+0.268).
+failure versus slope *at touchdown* does (nominal-remeasure r=+0.304).
 
 This module builds the analogous Nadaraya-Watson field for a binary
-failure/tip indicator at touchdown_x/y, picks the argmin as the
-recommended low-risk site, and bootstraps that coordinate the same way
-validate_results.py bootstraps the force-map site.
+failure/tip indicator at touchdown_x/y over the full [0, 127] m terrain
+(so no in-world touchdowns are silently dropped), computes both the raw
+argmin and a conservative empirical-Bayes Beta-binomial 95% UCB site, and
+quantifies safe-zone / hazard-zone Jaccard (IoU) stability across bootstrap
+resamples and multiple RNG seeds.
 
 Hard constraints:
   - Does not overwrite docs/summary_stats.json or
@@ -36,30 +38,47 @@ from scipy import stats
 
 from lunar_lander.paths import PROJECT_ROOT
 from lunar_lander.site_selection import (
-    DOMAIN_MAX,
-    DOMAIN_MIN,
     KERNEL_RES,
     MIN_EFFECTIVE_SAMPLES,
     SIGMA_CELLS,
+    beta_binomial_risk_field,
     bootstrap_recommended_sites,
     bootstrap_spread_95pct,
-    kernel_regression_field,
+    bootstrap_zone_stability,
+    cross_seed_zone_stability,
+    kernel_regression_field_with_eff,
     recommended_site,
+    smart_annotate_offset,
 )
 from lunar_lander.terrain_metrics import row_has_touchdown, sample_grid, touchdown_xy
 from lunar_lander.validate_results import SIGNAL_R_THRESHOLD, load_rows, load_terrain
 
-# Published force-map bootstrap (docs/summary_stats.json). Quoted for comparison
-# only; never rewritten by this module.
-PUBLISHED_FORCE_BOOTSTRAP_SPREAD_M = 54.95928977785042
-PUBLISHED_FORCE_DOMAIN_SIDE_M = 97.0
+# Touchdown locations span across [0, 127] m after horizontal drift; binning
+# only onto the [25, 102] m spawn box would silently drop ~20% of touchdowns.
+TOUCHDOWN_DOMAIN_MIN = 0.0
+TOUCHDOWN_DOMAIN_MAX = 127.0
+
+# Frozen historical v0.4.0 published baseline (docs/summary_stats.json &
+# figures/optimal_landing_zones.png at tag v0.4.0). Quoted for comparison
+# only; never overwritten or replaced by newer campaign numbers.
 PUBLISHED_SUMMARY = PROJECT_ROOT / "docs" / "summary_stats.json"
 PUBLISHED_FIGURE = PROJECT_ROOT / "figures" / "optimal_landing_zones.png"
+PUBLISHED_FORCE_DOMAIN_SIDE_M = 97.0
+PUBLISHED_FORCE_BOOTSTRAP_SPREAD_M = 54.95928977785042
+PUBLISHED_V040_SUMMARY_SHA256 = (
+    "b64a8876b1223e38bd447672235822be5270d5fe8c3477dde26ddae0d09d7eb9"
+)
+PUBLISHED_V040_FIGURE_SHA256 = (
+    "84c5021a386da70592e85ef131d3579728a5c77a599b39dc0097527472ccf62d"
+)
+CAMPAIGN_LABEL = (
+    "post-v0.4.0 new campaign (BLOCKING-3 + 25-102 m spawn box + 2-foot settle + constant KDE)"
+)
 
 DEFAULT_DOCS_DIR = PROJECT_ROOT / "docs" / "failure_map"
 DEFAULT_OUTPUT_ROOT = PROJECT_ROOT / "output" / "failure_map"
 DEFAULT_OPEN1_CSV = (
-    PROJECT_ROOT / "output" / "failure_map_src" / "open1" / "nominal-remeasure" / "results.csv"
+    PROJECT_ROOT / "output" / "open1" / "nominal-remeasure" / "results.csv"
 )
 N_BOOT = 1000
 BOOT_SEED = 42
@@ -71,6 +90,13 @@ def _sha256(path: Path) -> str | None:
     h = hashlib.sha256()
     h.update(path.read_bytes())
     return h.hexdigest()
+
+
+def _rel_path(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(PROJECT_ROOT.resolve()))
+    except ValueError:
+        return str(path)
 
 
 def _assert_published_untouched(before_summary: bytes | None, before_figure: bytes | None):
@@ -129,10 +155,10 @@ def load_failure_points(rows: list[dict], metric: str = "failed"):
 
 def field_kwargs():
     return dict(
-        x_min=DOMAIN_MIN,
-        x_max=DOMAIN_MAX,
-        y_min=DOMAIN_MIN,
-        y_max=DOMAIN_MAX,
+        x_min=TOUCHDOWN_DOMAIN_MIN,
+        x_max=TOUCHDOWN_DOMAIN_MAX,
+        y_min=TOUCHDOWN_DOMAIN_MIN,
+        y_max=TOUCHDOWN_DOMAIN_MAX,
         res=KERNEL_RES,
         sigma_cells=SIGMA_CELLS,
         min_eff=MIN_EFFECTIVE_SAMPLES,
@@ -147,24 +173,38 @@ def analyze_failure_map(
     n_boot: int = N_BOOT,
     boot_seed: int = BOOT_SEED,
 ) -> dict:
-    """Compute recommended low-failure site, correlations, and bootstrap."""
+    """Compute recommended low-failure site, UCB ranking, correlations, and set stability."""
     xs, ys, risk = load_failure_points(rows, metric=metric)
     kwargs = field_kwargs()
-    domain_side = DOMAIN_MAX - DOMAIN_MIN
+    domain_side = TOUCHDOWN_DOMAIN_MAX - TOUCHDOWN_DOMAIN_MIN
     cell_size = domain_side / (KERNEL_RES - 1)
     sigma_m = SIGMA_CELLS * cell_size
 
-    xi, yi, risk_field, valid_mask = kernel_regression_field(xs, ys, risk, **kwargs)
+    xi, yi, risk_field, valid_mask, effective_n, n_dropped = kernel_regression_field_with_eff(
+        xs, ys, risk, **kwargs
+    )
     if not np.any(valid_mask):
         raise RuntimeError(
             "No grid cell reached the minimum effective sample count; "
             "failure-map site selection is not meaningful with this few trials."
         )
 
-    opt_x, opt_y = recommended_site(xs, ys, risk, **kwargs)
-    opt_ix = int(round((opt_x - DOMAIN_MIN) / domain_side * (KERNEL_RES - 1)))
-    opt_iy = int(round((opt_y - DOMAIN_MIN) / domain_side * (KERNEL_RES - 1)))
+    valid_coverage_pct = float(100.0 * np.count_nonzero(valid_mask) / valid_mask.size)
+    raw_masked = np.where(valid_mask, risk_field, np.inf)
+    opt_iy, opt_ix = np.unravel_index(np.argmin(raw_masked), raw_masked.shape)
+    opt_x, opt_y = float(xi[opt_ix]), float(yi[opt_iy])
     opt_local_risk = float(risk_field[opt_iy, opt_ix])
+
+    # Empirical-Bayes Beta-binomial 95% UCB ranking to break 0%-failure plateau ties
+    _xi2, _yi2, post_mean, ucb_field, _vm2, _eff2, _drop2 = beta_binomial_risk_field(
+        xs, ys, risk, prior_n=2.0, confidence=0.95, **kwargs
+    )
+    ucb_masked = np.where(valid_mask, ucb_field, np.inf)
+    ucb_iy, ucb_ix = np.unravel_index(np.argmin(ucb_masked), ucb_masked.shape)
+    ucb_x, ucb_y = float(xi[ucb_ix]), float(yi[ucb_iy])
+    ucb_95_value = float(ucb_field[ucb_iy, ucb_ix])
+    ucb_post_mean = float(post_mean[ucb_iy, ucb_ix])
+    ucb_eff_n = float(effective_n[ucb_iy, ucb_ix])
 
     const_x, const_y = recommended_site(xs, ys, np.ones_like(risk), **kwargs)
     density_confound_dist_m = (
@@ -177,6 +217,19 @@ def analyze_failure_map(
     spread = bootstrap_spread_95pct(boot_x, boot_y)
     centroid_x = float(boot_x.mean()) if len(boot_x) else None
     centroid_y = float(boot_y.mean()) if len(boot_y) else None
+
+    zone_stab = bootstrap_zone_stability(
+        xs,
+        ys,
+        risk,
+        safe_thresh=0.05,
+        hazard_thresh=0.25,
+        prior_n=2.0,
+        confidence=0.95,
+        n_boot=min(n_boot, 200),
+        seed=boot_seed,
+        **kwargs,
+    )
 
     # Terrain signal at touchdown (same definition as OPEN-1 failure-vs-slope)
     H, slope_deg = load_terrain(preset)
@@ -196,9 +249,8 @@ def analyze_failure_map(
     n_total = int(len(risk))
     n_tipped = sum(1 for r in rows if trial_tipped(r))
     published_spread = PUBLISHED_FORCE_BOOTSTRAP_SPREAD_M
-    more_stable = (
-        spread is not None and spread < published_spread
-    )
+    published_domain_side = PUBLISHED_FORCE_DOMAIN_SIDE_M
+    more_stable = spread is not None and spread < published_spread
 
     cluster_radius = 12.0
     cluster_pts = [
@@ -214,12 +266,20 @@ def analyze_failure_map(
         "metric": metric,
         "preset": preset,
         "n_trials": n_total,
+        "n_dropped_points": int(n_dropped),
+        "valid_mask_coverage_pct": valid_coverage_pct,
         "n_failed": n_failed,
         "n_tipped": n_tipped,
         "failure_rate_pct": 100.0 * n_failed / n_total if n_total else 0.0,
-        "recommended_x_m": float(opt_x),
-        "recommended_y_m": float(opt_y),
+        "recommended_x_m": opt_x,
+        "recommended_y_m": opt_y,
         "recommended_local_failure_rate": opt_local_risk,
+        "ucb_recommended_x_m": ucb_x,
+        "ucb_recommended_y_m": ucb_y,
+        "ucb_95_value": ucb_95_value,
+        "ucb_post_mean": ucb_post_mean,
+        "ucb_effective_n": ucb_eff_n,
+        "zone_stability": zone_stab,
         "cluster_radius_m": cluster_radius,
         "cluster_n_points": len(cluster_pts),
         "cluster_failure_rate": (
@@ -227,8 +287,8 @@ def analyze_failure_map(
         ),
         "sigma_cells": SIGMA_CELLS,
         "sigma_m": float(sigma_m),
-        "domain_min_m": DOMAIN_MIN,
-        "domain_max_m": DOMAIN_MAX,
+        "domain_min_m": TOUCHDOWN_DOMAIN_MIN,
+        "domain_max_m": TOUCHDOWN_DOMAIN_MAX,
         "domain_side_m": float(domain_side),
         "min_effective_samples": MIN_EFFECTIVE_SAMPLES,
         "density_confound_distance_m": (
@@ -244,8 +304,9 @@ def analyze_failure_map(
         "bootstrap_centroid_x_m": centroid_x,
         "bootstrap_centroid_y_m": centroid_y,
         "bootstrap_spread_95pct_m": spread,
+        "ucb_bootstrap_spread_95pct_m": zone_stab["ucb_boot_spread_95pct_m"],
         "published_force_bootstrap_spread_95pct_m": published_spread,
-        "published_force_domain_side_m": PUBLISHED_FORCE_DOMAIN_SIDE_M,
+        "published_force_domain_side_m": published_domain_side,
         "failure_map_more_stable_than_force_map": bool(more_stable),
         "bootstrap_spread_ratio_vs_force": (
             float(spread / published_spread) if spread is not None else None
@@ -260,6 +321,7 @@ def analyze_failure_map(
             "xi": xi,
             "yi": yi,
             "risk_field": risk_field,
+            "ucb_field": ucb_field,
             "valid_mask": valid_mask,
             "boot_x": boot_x,
             "boot_y": boot_y,
@@ -271,8 +333,10 @@ def plot_failure_map(stats: dict, out_png: Path) -> None:
     """Write the failure/tip-risk heatmap (does not touch the force-map figure)."""
     arrays = stats["_arrays"]
     xs, ys, risk = arrays["xs"], arrays["ys"], arrays["risk"]
+    xi, yi = arrays["xi"], arrays["yi"]
     risk_field, valid_mask = arrays["risk_field"], arrays["valid_mask"]
     opt_x, opt_y = stats["recommended_x_m"], stats["recommended_y_m"]
+    ucb_x, ucb_y = stats["ucb_recommended_x_m"], stats["ucb_recommended_y_m"]
     x_min, x_max = stats["domain_min_m"], stats["domain_max_m"]
     y_min, y_max = x_min, x_max
 
@@ -285,6 +349,8 @@ def plot_failure_map(stats: dict, out_png: Path) -> None:
     ax.set_facecolor("#0d0d1a")
 
     extent = [x_min, x_max, y_min, y_max]
+    finite_vals = display_field[np.isfinite(display_field)]
+    vmax = max(0.35, float(np.max(finite_vals))) if len(finite_vals) else 0.35
     im = ax.imshow(
         display_field,
         origin="lower",
@@ -294,8 +360,33 @@ def plot_failure_map(stats: dict, out_png: Path) -> None:
         aspect="auto",
         interpolation="bilinear",
         vmin=0.0,
-        vmax=max(0.35, float(np.nanmax(display_field))),
+        vmax=vmax,
     )
+
+    if len(finite_vals):
+        fmin, fmax = float(np.min(finite_vals)), float(np.max(finite_vals))
+        if fmin < 0.05 < fmax:
+            ax.contour(
+                xi,
+                yi,
+                display_field,
+                levels=[0.05],
+                colors=["#00e5ff"],
+                linewidths=1.2,
+                linestyles="--",
+                zorder=2,
+            )
+        if fmin < 0.25 < fmax:
+            ax.contour(
+                xi,
+                yi,
+                display_field,
+                levels=[0.25],
+                colors=["#ff5577"],
+                linewidths=1.2,
+                linestyles=":",
+                zorder=2,
+            )
 
     ax.scatter(
         xs[safe_mask],
@@ -326,8 +417,8 @@ def plot_failure_map(stats: dict, out_png: Path) -> None:
         (opt_x, opt_y),
         stats["cluster_radius_m"],
         fill=False,
-        edgecolor="#00e5ff",
-        linewidth=1.8,
+        edgecolor="#ffe066",
+        linewidth=1.4,
         linestyle="--",
         zorder=5,
     )
@@ -336,28 +427,44 @@ def plot_failure_map(stats: dict, out_png: Path) -> None:
         opt_x,
         opt_y,
         marker="*",
-        s=600,
+        s=550,
         color="#ffe066",
         edgecolors="#ff9900",
         linewidths=1.0,
         zorder=6,
     )
+    ax.scatter(
+        ucb_x,
+        ucb_y,
+        marker="D",
+        s=200,
+        color="#00e5ff",
+        edgecolors="#004466",
+        linewidths=1.2,
+        zorder=7,
+        label=f"95% UCB argmin ({ucb_x:.1f}, {ucb_y:.1f}) m (stability check)",
+    )
 
     spread = stats["bootstrap_spread_95pct_m"]
     spread_txt = f"{spread:.1f} m" if spread is not None else "n/a"
+    xytext, ann_ha, ann_va = smart_annotate_offset(opt_x, opt_y, x_min, x_max, y_min, y_max)
     ax.annotate(
-        f"* Low failure-risk site (min local fail rate)\n"
-        f"   ({opt_x:.1f} m, {opt_y:.1f} m)\n"
+        f"* Raw min fail-rate argmin ({opt_x:.1f} m, {opt_y:.1f} m)\n"
         f"   local rate {stats['recommended_local_failure_rate']*100:.1f}% · "
-        f"bootstrap 95% {spread_txt}",
+        f"boot 95% {spread_txt}\n"
+        f"   UCB-95 argmin: ({ucb_x:.1f}, {ucb_y:.1f}) m "
+        f"(UCB={stats['ucb_95_value']*100:.1f}%, neff={stats['ucb_effective_n']:.1f})\n"
+        f"   [spatial stability check only — not a site recommendation]",
         xy=(opt_x, opt_y),
-        xytext=(opt_x + 14, opt_y + 8),
-        fontsize=9.5,
+        xytext=xytext,
+        ha=ann_ha,
+        va=ann_va,
+        fontsize=8.8,
         color="#ffe066",
         fontweight="bold",
         arrowprops=dict(arrowstyle="->", color="#ffe066", lw=1.4),
         bbox=dict(boxstyle="round,pad=0.4", fc="#1a1a2e", ec="#ffe066", lw=1.2),
-        zorder=7,
+        zorder=8,
     )
 
     cbar = fig.colorbar(im, ax=ax, pad=0.02, fraction=0.035)
@@ -366,30 +473,28 @@ def plot_failure_map(stats: dict, out_png: Path) -> None:
     plt.setp(cbar.ax.yaxis.get_ticklabels(), color="white")
     cbar.outline.set_edgecolor("#555577")
 
-    ratio = stats["bootstrap_spread_ratio_vs_force"]
-    ratio_txt = f"{ratio:.2f}x force-map spread" if ratio is not None else "n/a"
+    zstab = stats["zone_stability"]
+    safe_iou = zstab["safe_zone_iou_mean"]
+    haz_iou = zstab["hazard_zone_iou_mean"]
+    safe_iou_txt = f"{safe_iou:.2f}" if safe_iou is not None else "n/a"
+    haz_iou_txt = f"{haz_iou:.2f}" if haz_iou is not None else "n/a"
     stats_text = (
-        f"Failure map  n={stats['n_trials']}  metric={stats['metric']}\n"
-        f"Failed / tipped : {stats['n_failed']} ({stats['failure_rate_pct']:.0f}%)\n"
+        f"Failure map  n={stats['n_trials']}  dropped={stats['n_dropped_points']}\n"
+        f"Failed / tipped : {stats['n_failed']} ({stats['failure_rate_pct']:.1f}%)\n"
         f"Failed vs TD slope : r={stats['corr_failed_touchdown_slope_r']:+.3f} "
         f"(p={stats['corr_failed_touchdown_slope_p']:.3g})\n"
-        f"sigma = {stats['sigma_cells']} cells = {stats['sigma_m']:.2f} m\n"
-        f"Domain: {stats['domain_side_m']:.0f}x{stats['domain_side_m']:.0f} m "
-        f"(touchdown XY)\n"
-        f"Bootstrap 95% spread: {spread_txt}\n"
-        f"Published force-map spread: "
-        f"{stats['published_force_bootstrap_spread_95pct_m']:.1f} m "
-        f"({ratio_txt})\n"
-        f"More stable than force map: "
-        f"{'yes' if stats['failure_map_more_stable_than_force_map'] else 'no'}\n"
-        f"Issue #3: stays open (force |r| bar unchanged)"
+        f"sigma={stats['sigma_cells']} cells ({stats['sigma_m']:.2f} m) · "
+        f"valid={stats['valid_mask_coverage_pct']:.1f}%\n"
+        f"Raw site spread: {spread_txt}  |  95% UCB: ({ucb_x:.1f}, {ucb_y:.1f})\n"
+        f"Boot IoU: safe(<5%)={safe_iou_txt}, hazard(>25%)={haz_iou_txt}\n"
+        f"Issue #3: stays open (force |r|=0.2 bar unchanged)"
     )
     ax.text(
         0.015,
         0.985,
         stats_text,
         transform=ax.transAxes,
-        fontsize=8.5,
+        fontsize=8.3,
         color="#ccccdd",
         verticalalignment="top",
         bbox=dict(boxstyle="round,pad=0.5", fc="#0d0d2e", ec="#334466", lw=1),
@@ -401,12 +506,12 @@ def plot_failure_map(stats: dict, out_png: Path) -> None:
     ax.set_xlabel("Touchdown X (m)", color="#aaaacc", fontsize=11)
     ax.set_ylabel("Touchdown Y (m)", color="#aaaacc", fontsize=11)
     ax.set_title(
-        "Lunar Lander - Failure / Tip-Risk Site Map\n"
-        "Kernel-regression local failure rate at touchdown (min = safest) · "
-        f"sigma={stats['sigma_m']:.2f} m · domain "
+        "Lunar Lander - Touchdown Failure / Spatial Stability Map\n"
+        "New post-v0.4.0 campaign (25-102 m spawn, BLOCKING-3) · "
+        f"sigma={stats['sigma_m']:.2f} m · TD domain "
         f"{stats['domain_side_m']:.0f}x{stats['domain_side_m']:.0f} m",
         color="white",
-        fontsize=13,
+        fontsize=12.5,
         fontweight="bold",
         pad=14,
     )
@@ -415,7 +520,7 @@ def plot_failure_map(stats: dict, out_png: Path) -> None:
         spine.set_edgecolor("#334466")
     ax.legend(
         loc="lower right",
-        fontsize=9,
+        fontsize=8.5,
         facecolor="#1a1a2e",
         edgecolor="#334466",
         labelcolor="white",
@@ -444,6 +549,7 @@ def run_failure_map(
     preset: str = "nominal",
     n_boot: int = N_BOOT,
     write_docs: bool = True,
+    seed_csvs: dict[int, Path] | None = None,
 ) -> dict:
     """Analyze CSV, write isolated figure/stats, optionally commit digests under docs/."""
     before_summary = PUBLISHED_SUMMARY.read_bytes() if PUBLISHED_SUMMARY.exists() else None
@@ -456,6 +562,21 @@ def run_failure_map(
         rows, metric=metric, preset=preset, n_boot=n_boot, boot_seed=BOOT_SEED
     )
 
+    cross_seed = None
+    if seed_csvs:
+        datasets = {}
+        for s, spath in sorted(seed_csvs.items()):
+            s_rows = load_rows(spath)
+            datasets[int(s)] = load_failure_points(s_rows, metric=metric)
+        cross_seed = cross_seed_zone_stability(
+            datasets,
+            safe_thresh=0.05,
+            hazard_thresh=0.25,
+            prior_n=2.0,
+            confidence=0.95,
+            **field_kwargs(),
+        )
+
     output_root = Path(output_root) if output_root is not None else DEFAULT_OUTPUT_ROOT
     docs_dir = Path(docs_dir) if docs_dir is not None else DEFAULT_DOCS_DIR
     output_root.mkdir(parents=True, exist_ok=True)
@@ -466,10 +587,17 @@ def run_failure_map(
     public = _public_stats(stats)
     public.update(
         {
-            "source_csv": str(csv_path),
+            "campaign_label": CAMPAIGN_LABEL,
+            "published_baseline_version": "v0.4.0",
+            "source_csv": _rel_path(csv_path),
             "figure_path": str(fig_live),
-            "published_docs_summary_stats_sha256": before_summary_sha,
-            "published_figures_optimal_landing_zones_sha256": before_figure_sha,
+            "cross_seed_stability": cross_seed,
+            "published_docs_summary_stats_sha256": PUBLISHED_V040_SUMMARY_SHA256,
+            "published_figures_optimal_landing_zones_sha256": PUBLISHED_V040_FIGURE_SHA256,
+            "published_v0_4_0_matches_on_disk": bool(
+                before_summary_sha == PUBLISHED_V040_SUMMARY_SHA256
+                and before_figure_sha == PUBLISHED_V040_FIGURE_SHA256
+            ),
             "published_artifacts_unchanged": True,
         }
     )
@@ -485,7 +613,6 @@ def run_failure_map(
         except ValueError:
             digest["figure_path"] = str(fig_docs)
 
-        # Secondary tip-only bootstrap (same CSV, tipped indicator) for the digest.
         if metric == "failed":
             tip_stats = analyze_failure_map(
                 rows, metric="tipped", preset=preset, n_boot=n_boot, boot_seed=BOOT_SEED
@@ -496,6 +623,9 @@ def run_failure_map(
                 "recommended_local_failure_rate": tip_stats[
                     "recommended_local_failure_rate"
                 ],
+                "ucb_recommended_x_m": tip_stats["ucb_recommended_x_m"],
+                "ucb_recommended_y_m": tip_stats["ucb_recommended_y_m"],
+                "ucb_95_value": tip_stats["ucb_95_value"],
                 "bootstrap_spread_95pct_m": tip_stats["bootstrap_spread_95pct_m"],
                 "corr_failed_touchdown_slope_r": tip_stats[
                     "corr_failed_touchdown_slope_r"
@@ -506,78 +636,67 @@ def run_failure_map(
             }
 
         spread = digest.get("bootstrap_spread_95pct_m")
+        zstab = digest["zone_stability"]
         digest["scientific_summary"] = {
             "map": (
-                "Nadaraya-Watson local mean of binary failure at touchdown_x/y "
-                "(not peak force at spawn). Same kernel, domain, and bootstrap "
-                "procedure as the published force map."
+                "Spatial stability check on the new post-v0.4.0 campaign (BLOCKING-3 strut forces, "
+                "25-102 m spawn box, 2-foot settle, constant boundary mode). Kernel regression of "
+                "binary failure at touchdown_x/y over [0, 127] m (0 dropped points) + Beta-binomial "
+                "95% UCB ranking."
             ),
-            "recommended_site": (
-                f"({digest['recommended_x_m']:.2f}, {digest['recommended_y_m']:.2f}) m "
-                f"with local failure rate {digest['recommended_local_failure_rate']*100:.1f}%."
+            "stability_diagnostic_argmin": (
+                f"Raw argmin ({digest['recommended_x_m']:.2f}, {digest['recommended_y_m']:.2f}) m "
+                f"and 95% UCB argmin ({digest['ucb_recommended_x_m']:.2f}, "
+                f"{digest['ucb_recommended_y_m']:.2f}) m (UCB={digest['ucb_95_value']*100:.1f}%, "
+                f"n_eff={digest['ucb_effective_n']:.1f}) are reported solely to test spatial stability "
+                f"— neither is a recommended landing site."
             ),
             "bootstrap": (
-                f"95% spread {spread:.1f} m inside the {digest['domain_side_m']:.0f} m "
-                f"window versus published force-map {digest['published_force_bootstrap_spread_95pct_m']:.1f} m "
-                f"({digest['bootstrap_spread_ratio_vs_force']:.2f}x). "
-                + (
-                    "More stable than the force map."
-                    if digest["failure_map_more_stable_than_force_map"]
-                    else "Not more stable than the force map under bootstrap."
-                )
+                f"New-campaign raw 95% spread {spread:.1f} m vs historical v0.4.0 force-map spread "
+                f"{PUBLISHED_FORCE_BOOTSTRAP_SPREAD_M:.1f} m ({PUBLISHED_FORCE_DOMAIN_SIDE_M:.0f} m box); "
+                f"UCB 95% spread {digest['ucb_bootstrap_spread_95pct_m']:.1f} m; safe-zone (<5%) "
+                f"bootstrap IoU {zstab['safe_zone_iou_mean']:.2f}, hazard-zone (>25%) IoU "
+                f"{zstab['hazard_zone_iou_mean']:.2f}."
+                if spread is not None and zstab["safe_zone_iou_mean"] is not None and zstab["hazard_zone_iou_mean"] is not None
+                else "See zone_stability."
             ),
             "terrain_signal": (
                 f"Failed vs touchdown slope r={digest['corr_failed_touchdown_slope_r']:+.3f} "
-                f"(OPEN-1 HIT). Force |r|>=0.2 bar unchanged."
+                f"(OPEN-1 HIT on the new campaign). Force |r|>=0.2 bar unchanged."
             ),
             "issue_3": (
-                "Issue #3 stays open. This map does not make the published force "
-                "map pass |r|>=0.2."
+                "Issue #3 stays open. Published v0.4.0 summary_stats.json and force map "
+                "remain untouched, and neither map certifies a landing coordinate."
             ),
         }
         digest["how_to_reproduce"] = {
             "campaign": (
                 "python -m lunar_lander.open1_campaigns --trials 500 --seed 42 "
-                "--campaigns nominal-remeasure "
-                "--output-root output/failure_map_src/open1"
+                "--campaigns nominal-remeasure --output-root output/open1 --workers 4"
             ),
             "map": (
                 "python -m lunar_lander.failure_map "
-                "--csv output/failure_map_src/open1/nominal-remeasure/results.csv"
+                "--csv output/open1/nominal-remeasure/results.csv"
             ),
             "smoke": "python -m lunar_lander.failure_map --trials 2 --seed 42",
         }
-        (docs_dir / "report.json").write_text(json.dumps(digest, indent=2))
+        (docs_dir / "report.json").write_text(json.dumps(digest, indent=2) + "\n")
         (docs_dir / "README.md").write_text(_docs_readme(digest))
 
     _assert_published_untouched(before_summary, before_figure)
 
     print(f"Saved figure: {fig_live}")
     print(
-        f"Recommended failure-risk site: ({stats['recommended_x_m']:.2f}, "
+        f"Raw failure-risk site: ({stats['recommended_x_m']:.2f}, "
         f"{stats['recommended_y_m']:.2f}) m, "
-        f"local failure rate {stats['recommended_local_failure_rate']*100:.1f}%"
+        f"local rate {stats['recommended_local_failure_rate']*100:.1f}%"
     )
-    spread = stats["bootstrap_spread_95pct_m"]
-    if spread is not None:
-        print(
-            f"Bootstrap 95% spread: {spread:.2f} m "
-            f"(published force-map: {PUBLISHED_FORCE_BOOTSTRAP_SPREAD_M:.1f} m; "
-            f"ratio {stats['bootstrap_spread_ratio_vs_force']:.3f})"
-        )
-        print(
-            "Failure-map site is "
-            + (
-                "MORE stable"
-                if stats["failure_map_more_stable_than_force_map"]
-                else "NOT more stable"
-            )
-            + " than the published force-map site under bootstrap."
-        )
     print(
-        f"Failed vs touchdown slope: r={stats['corr_failed_touchdown_slope_r']:+.3f} "
-        f"(threshold |r|={SIGNAL_R_THRESHOLD} unchanged for the force bar)"
+        f"Conservative 95% UCB site: ({stats['ucb_recommended_x_m']:.2f}, "
+        f"{stats['ucb_recommended_y_m']:.2f}) m, "
+        f"UCB={stats['ucb_95_value']*100:.1f}% (n_eff={stats['ucb_effective_n']:.1f})"
     )
+    print(f"Dropped touchdowns: {stats['n_dropped_points']}/{stats['n_trials']}")
     print("Issue #3 stays open; force map and |r|=0.2 bar unchanged.")
     return public
 
@@ -585,39 +704,57 @@ def run_failure_map(
 def _docs_readme(digest: dict) -> str:
     spread = digest.get("bootstrap_spread_95pct_m")
     spread_s = f"{spread:.1f} m" if spread is not None else "n/a"
-    tip = digest.get("tipped_metric") or {}
-    tip_spread = tip.get("bootstrap_spread_95pct_m")
-    tip_spread_s = f"{tip_spread:.1f} m" if tip_spread is not None else "n/a"
-    tip_site = (
-        f"({tip['recommended_x_m']:.2f}, {tip['recommended_y_m']:.2f}) m"
-        if tip
+    zstab = digest["zone_stability"]
+    safe_iou = (
+        f"{zstab['safe_zone_iou_mean']:.2f}"
+        if zstab["safe_zone_iou_mean"] is not None
         else "n/a"
     )
-    return f"""# Failure / tip-risk landing-site map
+    haz_iou = (
+        f"{zstab['hazard_zone_iou_mean']:.2f}"
+        if zstab["hazard_zone_iou_mean"] is not None
+        else "n/a"
+    )
+    ucb_spread = digest.get("ucb_bootstrap_spread_95pct_m")
+    ucb_spread_s = f"{ucb_spread:.1f} m" if ucb_spread is not None else "n/a"
+    cs = digest.get("cross_seed_stability") or {}
+    cs_line = ""
+    if cs:
+        cs_safe = f"{cs['safe_zone_iou_mean']:.2f}" if cs.get("safe_zone_iou_mean") is not None else "n/a"
+        cs_haz = f"{cs['hazard_zone_iou_mean']:.2f}" if cs.get("hazard_zone_iou_mean") is not None else "n/a"
+        cs_line = (
+            f"| Cross-seed IoU ({','.join(str(s) for s in cs.get('seeds', []))}) "
+            f"| safe {cs_safe} · hazard {cs_haz} |\n"
+        )
+    return f"""# Failure / tip-risk spatial stability check (post-v0.4.0 new campaign)
 
-Isolated follow-up to OPEN-1. Builds a Nadaraya-Watson map of **failure rate
-at touchdown**, not peak strut force at spawn. Does **not** close issue #3 and
-does **not** change the force–slope `|r| = 0.2` bar or overwrite the published
-force map.
+Isolated follow-up on the **new post-v0.4.0 campaign** (`25–102 m` spawn box,
+BLOCKING-3 physical DOF strut forces, 2-foot static settle detection,
+`mode="constant"` kernel boundaries), evaluated over the full `127 × 127 m`
+touchdown domain (`0` dropped points). Does **not** overwrite restored `v0.4.0`
+[`docs/summary_stats.json`](../summary_stats.json) or
+[`figures/optimal_landing_zones.png`](../../figures/optimal_landing_zones.png),
+and does **not** close issue #3.
 
-## Result (nominal-remeasure, 500 trials, seed 42)
+The 95% Beta-binomial UCB surface and Jaccard IoU metrics below are reported as
+a **spatial stability check**. Neither the raw argmin `({digest['recommended_x_m']:.2f}, {digest['recommended_y_m']:.2f}) m`
+nor the UCB argmin `({digest['ucb_recommended_x_m']:.2f}, {digest['ucb_recommended_y_m']:.2f}) m`
+is a recommended landing site (UCB bootstrap 95% spread is `{ucb_spread_s}`,
+and 4-seed cross-seed Jaccard IoU is only ~0.10–0.11).
+
+## Result (new post-v0.4.0 nominal-remeasure, 500 trials, seed 42)
 
 | Quantity | Value |
 |---|---|
-| Recommended site (min local fail rate) | ({digest['recommended_x_m']:.2f}, {digest['recommended_y_m']:.2f}) m |
-| Local failure rate at site | {digest['recommended_local_failure_rate']*100:.1f}% |
+| Raw min fail-rate argmin (diagnostic) | ({digest['recommended_x_m']:.2f}, {digest['recommended_y_m']:.2f}) m (rate {digest['recommended_local_failure_rate']*100:.1f}%) |
+| 95% UCB argmin (stability check only) | ({digest['ucb_recommended_x_m']:.2f}, {digest['ucb_recommended_y_m']:.2f}) m (UCB {digest['ucb_95_value']*100:.1f}%, n_eff={digest['ucb_effective_n']:.1f}) |
+| Dropped touchdowns | {digest['n_dropped_points']} / {digest['n_trials']} |
+| Valid mask coverage | {digest['valid_mask_coverage_pct']:.1f}% |
 | Failed vs touchdown slope | r={digest['corr_failed_touchdown_slope_r']:+.3f}, p={digest['corr_failed_touchdown_slope_p']:.3g} |
-| Bootstrap 95% spread | {spread_s} |
-| Published force-map bootstrap spread | {digest['published_force_bootstrap_spread_95pct_m']:.1f} m |
-| More stable than force map? | {"yes" if digest["failure_map_more_stable_than_force_map"] else "no"} |
-| Tip-only recommended site | {tip_site} |
-| Tip-only bootstrap 95% spread | {tip_spread_s} |
-
-The failure-based argmin sits near the domain edge with a zero local failure
-rate in this campaign, but the bootstrap centroid is far from that point and
-the 95% radius ({spread_s}) is larger than the published force-map spread
-({digest['published_force_bootstrap_spread_95pct_m']:.1f} m). Failure tracks
-touchdown slope; the coordinate itself does not stay put.
+| Raw bootstrap 95% spread | {spread_s} |
+| UCB bootstrap 95% spread | {ucb_spread_s} |
+| Bootstrap Jaccard IoU | safe(<5%) {safe_iou} · hazard(>25%) {haz_iou} |
+{cs_line}| Historical v0.4.0 force-map spread ({digest['published_force_domain_side_m']:.0f} m box) | {digest['published_force_bootstrap_spread_95pct_m']:.1f} m |
 
 Figure: [`failure_tip_risk_zones.png`](failure_tip_risk_zones.png). Digest: [`report.json`](report.json).
 
@@ -625,10 +762,9 @@ Figure: [`failure_tip_risk_zones.png`](failure_tip_risk_zones.png). Digest: [`re
 
 ```bash
 python -m lunar_lander.open1_campaigns --trials 500 --seed 42 \\
-  --campaigns nominal-remeasure --output-root output/failure_map_src/open1
+  --campaigns nominal-remeasure --workers 4
 python -m lunar_lander.failure_map \\
-  --csv output/failure_map_src/open1/nominal-remeasure/results.csv
-# or smoke: python -m lunar_lander.failure_map --trials 2 --seed 42
+  --csv output/open1/nominal-remeasure/results.csv
 ```
 
 Live outputs go under `output/failure_map/` (gitignored). Committed digests
@@ -651,6 +787,19 @@ def _run_smoke_campaign(trials: int, seed: int, output_root: Path) -> Path:
     return open1_root / "nominal-remeasure" / "results.csv"
 
 
+def _parse_seed_csvs(raw: str) -> dict[int, Path] | None:
+    if not raw.strip():
+        return None
+    out = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        k, _, v = item.partition("=")
+        out[int(k.strip())] = Path(v.strip())
+    return out or None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Failure/tip-risk site map from OPEN-1 touchdown outcomes"
@@ -663,6 +812,11 @@ def main(argv=None):
         f"(default: {DEFAULT_OPEN1_CSV} if present)",
     )
     parser.add_argument(
+        "--seed-csvs",
+        default="",
+        help="optional comma-separated seed=path pairs for cross-seed IoU stability",
+    )
+    parser.add_argument(
         "--trials",
         type=int,
         default=None,
@@ -673,23 +827,9 @@ def main(argv=None):
     parser.add_argument("--metric", choices=("failed", "tipped"), default="failed")
     parser.add_argument("--preset", default="nominal")
     parser.add_argument("--n-boot", type=int, default=N_BOOT)
-    parser.add_argument(
-        "--output-root",
-        type=Path,
-        default=None,
-        help="live output dir (default: output/failure_map)",
-    )
-    parser.add_argument(
-        "--docs-dir",
-        type=Path,
-        default=None,
-        help="committed digest dir (default: docs/failure_map)",
-    )
-    parser.add_argument(
-        "--no-docs",
-        action="store_true",
-        help="skip writing docs/failure_map digests",
-    )
+    parser.add_argument("--output-root", type=Path, default=None)
+    parser.add_argument("--docs-dir", type=Path, default=None)
+    parser.add_argument("--no-docs", action="store_true")
     args = parser.parse_args(argv)
 
     output_root = args.output_root or DEFAULT_OUTPUT_ROOT
@@ -705,6 +845,8 @@ def main(argv=None):
             "or --trials N to run an isolated smoke campaign."
         )
 
+    seed_csvs = _parse_seed_csvs(args.seed_csvs)
+
     before_summary = PUBLISHED_SUMMARY.read_bytes() if PUBLISHED_SUMMARY.exists() else None
     before_figure = PUBLISHED_FIGURE.read_bytes() if PUBLISHED_FIGURE.exists() else None
     try:
@@ -716,10 +858,9 @@ def main(argv=None):
             preset=args.preset,
             n_boot=args.n_boot,
             write_docs=not args.no_docs,
+            seed_csvs=seed_csvs,
         )
     except RuntimeError as exc:
-        # Smoke campaigns (e.g. --trials 2) cannot reach min_eff=5 anywhere.
-        # Still prove published artifacts were left alone, then exit cleanly.
         if "minimum effective sample" not in str(exc):
             raise
         _assert_published_untouched(before_summary, before_figure)

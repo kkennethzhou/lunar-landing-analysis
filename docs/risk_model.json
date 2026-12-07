@@ -1,0 +1,389 @@
+{
+  "description": "Multivariable L2 logistic regression & stratified CV ROC-AUC failure risk decomposition",
+  "campaign_label": "post-v0.4.0 new campaign (BLOCKING-3 + 25-102 m spawn box + 2-foot settle + constant KDE)",
+  "published_baseline_version": "v0.4.0",
+  "published_artifacts_unchanged": true,
+  "published_docs_summary_stats_sha256": "b64a8876b1223e38bd447672235822be5270d5fe8c3477dde26ddae0d09d7eb9",
+  "published_figures_optimal_landing_zones_sha256": "84c5021a386da70592e85ef131d3579728a5c77a599b39dc0097527472ccf62d",
+  "published_v0_4_0_matches_on_disk": true,
+  "interpretation_notes": {
+    "touchdown_tilt_deg": "Attitude measured at first contact (contact-state variable evolved during descent), not a pre-descent RNG draw; init_tilt_deg is the pre-descent tilt draw.",
+    "terrain_effect": "Terrain discrimination in M2/M3/M4 is carried primarily by local roughness (touchdown_local_roughness_m, pooled M4 OR ~3.47/SD; M3 OR ~3.38/SD) and foot-height spread, not the pointwise slope coefficient \u2014 conditional on roughness, touchdown_slope_deg flips sign (pooled M3/M4 partial OR ~0.65/SD).",
+    "directional_term": "upslope_vel_mps = v_h \u00b7 grad H (positive = moving upslope; negative coefficient / OR ~0.75/SD means moving downslope raises tip risk). Adding terrain lifts pooled 5-fold CV ROC-AUC from 0.728 (M1) to 0.852 (M3, +0.124); adding upslope_vel_mps adds +0.002 to 0.854 (M4, LR chi2_1 = 21.6, p = 3.3e-6)."
+  },
+  "seed_42_nominal": {
+    "source_csv": "output/open1/nominal-remeasure/results.csv",
+    "preset": "nominal",
+    "n_trials": 500,
+    "n_failed": 78,
+    "failure_rate_pct": 15.6,
+    "cv_folds": 5,
+    "cv_seed": 42,
+    "l2_penalty": 1.0,
+    "models": {
+      "M1_approach": {
+        "features": [
+          "drift_mps",
+          "touchdown_vz_target",
+          "init_tilt_deg",
+          "friction_scale",
+          "touchdown_tilt_deg"
+        ],
+        "n_features": 5,
+        "cv_roc_auc_mean": 0.7675776143790849,
+        "cv_roc_auc_std": 0.06568988158539275,
+        "oof_roc_auc": 0.7668611009843237,
+        "in_sample_roc_auc": 0.7846943735569328,
+        "cv_brier_mean": 0.11130894544045941,
+        "cv_logloss_mean": 0.37376969283228473,
+        "standardized_coefs": {
+          "drift_mps": 0.475935548384371,
+          "touchdown_vz_target": 0.036993041147662734,
+          "init_tilt_deg": 0.15010731729240337,
+          "friction_scale": 0.5992512247127028,
+          "touchdown_tilt_deg": 0.8874327771771544
+        },
+        "odds_ratios_per_sd": {
+          "drift_mps": 1.6095192764976285,
+          "touchdown_vz_target": 1.0376857997107791,
+          "init_tilt_deg": 1.1619589343240968,
+          "friction_scale": 1.8207549535333898,
+          "touchdown_tilt_deg": 2.428886148532934
+        },
+        "intercept": -2.1257245157870983,
+        "nll_unpenalized": 180.6849885198813
+      },
+      "M2_terrain": {
+        "features": [
+          "touchdown_slope_deg",
+          "feet_mean_slope_deg",
+          "feet_elev_std_m",
+          "feet_plane_residual_rms_m",
+          "touchdown_local_roughness_m"
+        ],
+        "n_features": 5,
+        "cv_roc_auc_mean": 0.6728530578898225,
+        "cv_roc_auc_std": 0.08692311074408304,
+        "oof_roc_auc": 0.6587373921497144,
+        "in_sample_roc_auc": 0.6870518896585247,
+        "cv_brier_mean": 0.11653679861049837,
+        "cv_logloss_mean": 0.39398617868507807,
+        "standardized_coefs": {
+          "touchdown_slope_deg": -0.2067828889831079,
+          "feet_mean_slope_deg": -0.015763645912425243,
+          "feet_elev_std_m": 0.1490055421254051,
+          "feet_plane_residual_rms_m": 0.18123478105186475,
+          "touchdown_local_roughness_m": 0.8173913011342275
+        },
+        "odds_ratios_per_sd": {
+          "touchdown_slope_deg": 0.8131961846736522,
+          "feet_mean_slope_deg": 0.9843599500605176,
+          "feet_elev_std_m": 1.1606794218221712,
+          "feet_plane_residual_rms_m": 1.198696577501756,
+          "touchdown_local_roughness_m": 2.2645845061952117
+        },
+        "intercept": -1.8802127603850693,
+        "nll_unpenalized": 190.40519009817075
+      },
+      "M3_approach_plus_terrain": {
+        "features": [
+          "drift_mps",
+          "touchdown_vz_target",
+          "init_tilt_deg",
+          "friction_scale",
+          "touchdown_tilt_deg",
+          "touchdown_slope_deg",
+          "feet_mean_slope_deg",
+          "feet_elev_std_m",
+          "feet_plane_residual_rms_m",
+          "touchdown_local_roughness_m"
+        ],
+        "n_features": 10,
+        "cv_roc_auc_mean": 0.857626050420168,
+        "cv_roc_auc_std": 0.024061450507654927,
+        "oof_roc_auc": 0.8590655000607608,
+        "in_sample_roc_auc": 0.8806051768137076,
+        "cv_brier_mean": 0.09674885820323545,
+        "cv_logloss_mean": 0.3162663351159881,
+        "standardized_coefs": {
+          "drift_mps": 0.6219387589541462,
+          "touchdown_vz_target": 0.08469582460039836,
+          "init_tilt_deg": 0.2018729025521788,
+          "friction_scale": 0.7804118198937939,
+          "touchdown_tilt_deg": 1.0439699894183732,
+          "touchdown_slope_deg": -0.1889035257811863,
+          "feet_mean_slope_deg": -0.1944156743203178,
+          "feet_elev_std_m": 0.3559819960781822,
+          "feet_plane_residual_rms_m": 0.2783630934202327,
+          "touchdown_local_roughness_m": 0.9895090895802556
+        },
+        "odds_ratios_per_sd": {
+          "drift_mps": 1.8625355511480777,
+          "touchdown_vz_target": 1.0883859561099833,
+          "init_tilt_deg": 1.2236924700374616,
+          "friction_scale": 2.182370824184365,
+          "touchdown_tilt_deg": 2.8404713008786375,
+          "touchdown_slope_deg": 0.8278663706036538,
+          "feet_mean_slope_deg": 0.8233156019771105,
+          "feet_elev_std_m": 1.4275818459605314,
+          "feet_plane_residual_rms_m": 1.3209657441137044,
+          "touchdown_local_roughness_m": 2.6899136415361413
+        },
+        "intercept": -2.4885913042494217,
+        "nll_unpenalized": 146.81016261037644
+      },
+      "M4_full_with_directional": {
+        "features": [
+          "drift_mps",
+          "touchdown_vz_target",
+          "init_tilt_deg",
+          "friction_scale",
+          "touchdown_tilt_deg",
+          "touchdown_slope_deg",
+          "feet_mean_slope_deg",
+          "feet_elev_std_m",
+          "feet_plane_residual_rms_m",
+          "touchdown_local_roughness_m",
+          "upslope_vel_mps"
+        ],
+        "n_features": 11,
+        "cv_roc_auc_mean": 0.8565114379084967,
+        "cv_roc_auc_std": 0.02652633025959129,
+        "oof_roc_auc": 0.8573338194191275,
+        "in_sample_roc_auc": 0.8800583302952971,
+        "cv_brier_mean": 0.09606855119843491,
+        "cv_logloss_mean": 0.31592196562636987,
+        "standardized_coefs": {
+          "drift_mps": 0.6246968947092929,
+          "touchdown_vz_target": 0.07612130176830319,
+          "init_tilt_deg": 0.20578533055193107,
+          "friction_scale": 0.7906866234835913,
+          "touchdown_tilt_deg": 1.0450269354313242,
+          "touchdown_slope_deg": -0.18421153421259695,
+          "feet_mean_slope_deg": -0.19730967166504332,
+          "feet_elev_std_m": 0.3254851851717207,
+          "feet_plane_residual_rms_m": 0.27790272171107494,
+          "touchdown_local_roughness_m": 1.0096518330908517,
+          "upslope_vel_mps": -0.14208803182927193
+        },
+        "odds_ratios_per_sd": {
+          "drift_mps": 1.8676797680100221,
+          "touchdown_vz_target": 1.0790934621637749,
+          "init_tilt_deg": 1.2284894565334712,
+          "friction_scale": 2.204909849502377,
+          "touchdown_tilt_deg": 2.8434751128489073,
+          "touchdown_slope_deg": 0.8317598395533662,
+          "feet_mean_slope_deg": 0.8209363732125282,
+          "feet_elev_std_m": 1.3847023200573632,
+          "feet_plane_residual_rms_m": 1.3203577488190028,
+          "touchdown_local_roughness_m": 2.7446452539896,
+          "upslope_vel_mps": 0.8675448815613519
+        },
+        "intercept": -2.49551956756192,
+        "nll_unpenalized": 146.07412229510402
+      }
+    },
+    "lr_test_m3_vs_m1_terrain_added": {
+      "lr_stat": 67.74965181900973,
+      "df": 5,
+      "lr_p_value": 3.010333184440257e-13,
+      "cv_auc_delta": 0.09004843604108315
+    },
+    "lr_test_m4_vs_m3_directional": {
+      "lr_stat": 1.4720806305448377,
+      "df": 1,
+      "lr_p_value": 0.22501770379766659,
+      "cv_auc_delta": -0.0011146125116713312
+    }
+  },
+  "pooled_multi_seed": {
+    "source_csvs": [
+      "output/open1/nominal-remeasure/results.csv",
+      "output/seed_check/seed_7/results.csv",
+      "output/seed_check/seed_123/results.csv",
+      "output/seed_check/seed_2026/results.csv"
+    ],
+    "preset": "nominal",
+    "n_trials": 2000,
+    "n_failed": 305,
+    "failure_rate_pct": 15.25,
+    "cv_folds": 5,
+    "cv_seed": 42,
+    "l2_penalty": 1.0,
+    "models": {
+      "M1_approach": {
+        "features": [
+          "drift_mps",
+          "touchdown_vz_target",
+          "init_tilt_deg",
+          "friction_scale",
+          "touchdown_tilt_deg"
+        ],
+        "n_features": 5,
+        "cv_roc_auc_mean": 0.7276173896223221,
+        "cv_roc_auc_std": 0.040484419217359735,
+        "oof_roc_auc": 0.7272730789690024,
+        "in_sample_roc_auc": 0.7330586585424828,
+        "cv_brier_mean": 0.11608181116134828,
+        "cv_logloss_mean": 0.38315489044513173,
+        "standardized_coefs": {
+          "drift_mps": 0.5353633931896096,
+          "touchdown_vz_target": 0.006674923302585816,
+          "init_tilt_deg": 0.005896660171940162,
+          "friction_scale": 0.5112266658066696,
+          "touchdown_tilt_deg": 0.5754300950600344
+        },
+        "odds_ratios_per_sd": {
+          "drift_mps": 1.708068830068921,
+          "touchdown_vz_target": 1.0066972502523812,
+          "init_tilt_deg": 1.0059140796947026,
+          "friction_scale": 1.6673352041146492,
+          "touchdown_tilt_deg": 1.7778950263666344
+        },
+        "intercept": -1.9915137580179156,
+        "nll_unpenalized": 760.4563792165535
+      },
+      "M2_terrain": {
+        "features": [
+          "touchdown_slope_deg",
+          "feet_mean_slope_deg",
+          "feet_elev_std_m",
+          "feet_plane_residual_rms_m",
+          "touchdown_local_roughness_m"
+        ],
+        "n_features": 5,
+        "cv_roc_auc_mean": 0.7188693843996325,
+        "cv_roc_auc_std": 0.0393349009856108,
+        "oof_roc_auc": 0.7193684414139949,
+        "in_sample_roc_auc": 0.7229624256492093,
+        "cv_brier_mean": 0.10573981228554749,
+        "cv_logloss_mean": 0.3629125838160102,
+        "standardized_coefs": {
+          "touchdown_slope_deg": -0.2913992052364582,
+          "feet_mean_slope_deg": -0.05538256524741117,
+          "feet_elev_std_m": 0.14876383105330496,
+          "feet_plane_residual_rms_m": 0.1694492076509969,
+          "touchdown_local_roughness_m": 1.1014461813104321
+        },
+        "odds_ratios_per_sd": {
+          "touchdown_slope_deg": 0.7472173254010174,
+          "feet_mean_slope_deg": 0.9461231248818244,
+          "feet_elev_std_m": 1.1603989066579343,
+          "feet_plane_residual_rms_m": 1.184652174238294,
+          "touchdown_local_roughness_m": 3.008513735735718
+        },
+        "intercept": -1.9787115037855914,
+        "nll_unpenalized": 720.4769401220229
+      },
+      "M3_approach_plus_terrain": {
+        "features": [
+          "drift_mps",
+          "touchdown_vz_target",
+          "init_tilt_deg",
+          "friction_scale",
+          "touchdown_tilt_deg",
+          "touchdown_slope_deg",
+          "feet_mean_slope_deg",
+          "feet_elev_std_m",
+          "feet_plane_residual_rms_m",
+          "touchdown_local_roughness_m"
+        ],
+        "n_features": 10,
+        "cv_roc_auc_mean": 0.851762657768751,
+        "cv_roc_auc_std": 0.031691756279120756,
+        "oof_roc_auc": 0.850041104502152,
+        "in_sample_roc_auc": 0.855449489820591,
+        "cv_brier_mean": 0.0947687722630994,
+        "cv_logloss_mean": 0.30951482763081256,
+        "standardized_coefs": {
+          "drift_mps": 0.6603514053281501,
+          "touchdown_vz_target": 0.040030634653310256,
+          "init_tilt_deg": 0.033110005842894946,
+          "friction_scale": 0.6738527516899423,
+          "touchdown_tilt_deg": 0.6944136521687314,
+          "touchdown_slope_deg": -0.4282254878146277,
+          "feet_mean_slope_deg": -0.06610294014757258,
+          "feet_elev_std_m": 0.31113091581054747,
+          "feet_plane_residual_rms_m": 0.24923378380451983,
+          "touchdown_local_roughness_m": 1.218014042486824
+        },
+        "odds_ratios_per_sd": {
+          "drift_mps": 1.9354723502107958,
+          "touchdown_vz_target": 1.0408426595580134,
+          "init_tilt_deg": 1.0336642420934237,
+          "friction_scale": 1.9617810344723032,
+          "touchdown_tilt_deg": 2.002534547845242,
+          "touchdown_slope_deg": 0.6516644558366098,
+          "feet_mean_slope_deg": 0.936034503802068,
+          "feet_elev_std_m": 1.3649679053693164,
+          "feet_plane_residual_rms_m": 1.2830419524392995,
+          "touchdown_local_roughness_m": 3.3804675978539698
+        },
+        "intercept": -2.413841088108973,
+        "nll_unpenalized": 608.1849334220365
+      },
+      "M4_full_with_directional": {
+        "features": [
+          "drift_mps",
+          "touchdown_vz_target",
+          "init_tilt_deg",
+          "friction_scale",
+          "touchdown_tilt_deg",
+          "touchdown_slope_deg",
+          "feet_mean_slope_deg",
+          "feet_elev_std_m",
+          "feet_plane_residual_rms_m",
+          "touchdown_local_roughness_m",
+          "upslope_vel_mps"
+        ],
+        "n_features": 11,
+        "cv_roc_auc_mean": 0.8538710769379565,
+        "cv_roc_auc_std": 0.02621167092299962,
+        "oof_roc_auc": 0.8530315779293003,
+        "in_sample_roc_auc": 0.8597611103051405,
+        "cv_brier_mean": 0.09280517778332836,
+        "cv_logloss_mean": 0.30526180026274097,
+        "standardized_coefs": {
+          "drift_mps": 0.6596832712802178,
+          "touchdown_vz_target": 0.023991943565923022,
+          "init_tilt_deg": 0.044114027979827684,
+          "friction_scale": 0.6884705794239373,
+          "touchdown_tilt_deg": 0.6920403546583498,
+          "touchdown_slope_deg": -0.4233316338822031,
+          "feet_mean_slope_deg": -0.09100776195683032,
+          "feet_elev_std_m": 0.3077336807669954,
+          "feet_plane_residual_rms_m": 0.25604569562998847,
+          "touchdown_local_roughness_m": 1.244733287746699,
+          "upslope_vel_mps": -0.29088320233911497
+        },
+        "odds_ratios_per_sd": {
+          "drift_mps": 1.9341796271390275,
+          "touchdown_vz_target": 1.024282065796441,
+          "init_tilt_deg": 1.0451015189092145,
+          "friction_scale": 1.9906686342726376,
+          "touchdown_tilt_deg": 1.997787572808533,
+          "touchdown_slope_deg": 0.6548614228606893,
+          "feet_mean_slope_deg": 0.9130106241227122,
+          "feet_elev_std_m": 1.3603386563436386,
+          "feet_plane_residual_rms_m": 1.2918117567430654,
+          "touchdown_local_roughness_m": 3.4720086485842945,
+          "upslope_vel_mps": 0.7476029911996468
+        },
+        "intercept": -2.4303396684572407,
+        "nll_unpenalized": 597.3771787965607
+      }
+    },
+    "lr_test_m3_vs_m1_terrain_added": {
+      "lr_stat": 304.54289158903407,
+      "df": 5,
+      "lr_p_value": 1.0566081080042834e-63,
+      "cv_auc_delta": 0.1241452681464289
+    },
+    "lr_test_m4_vs_m3_directional": {
+      "lr_stat": 21.615509250951618,
+      "df": 1,
+      "lr_p_value": 3.331470465884077e-06,
+      "cv_auc_delta": 0.0021084191692054555
+    }
+  }
+}

@@ -1,0 +1,74 @@
+{
+  "question": "Does failure versus slope at touchdown stay near r=+0.268 off seed 42?",
+  "reference_seed_42_r": 0.26796057320291145,
+  "n_trials": 500,
+  "preset": "nominal",
+  "signal_r_threshold_unchanged": 0.2,
+  "seeds": [
+    {
+      "seed": 7,
+      "n_trials": 500,
+      "failure_rate_pct": 18.0,
+      "corr_failed_touchdown_slope_r": 0.5167751093795367,
+      "corr_failed_touchdown_slope_p": 1.7378230287012098e-35,
+      "failure_touchdown_signal_ok": true,
+      "corr_failed_spawn_slope_r": 0.003562984812203726,
+      "corr_failed_spawn_slope_p": 0.9366575134975963,
+      "corr_force_touchdown_slope_r": 0.06770195530763375,
+      "corr_force_spawn_slope_r": 0.024197121545458333,
+      "corr_force_drift_r": 0.5321695337823197,
+      "signal_r_threshold": 0.2,
+      "n_bottomed_out": 1,
+      "stroke_max_m": 0.802,
+      "outcome_counts": {
+        "landed": 410,
+        "tipped": 86,
+        "failed": 1,
+        "timeout": 3
+      }
+    },
+    {
+      "seed": 123,
+      "n_trials": 500,
+      "failure_rate_pct": 16.4,
+      "corr_failed_touchdown_slope_r": 0.41457278673275244,
+      "corr_failed_touchdown_slope_p": 3.450408422847129e-22,
+      "failure_touchdown_signal_ok": true,
+      "corr_failed_spawn_slope_r": 0.09624572396225684,
+      "corr_failed_spawn_slope_p": 0.03141857234197016,
+      "corr_force_touchdown_slope_r": -0.10567227739834807,
+      "corr_force_spawn_slope_r": 0.04267620262739756,
+      "corr_force_drift_r": 0.580294189250727,
+      "signal_r_threshold": 0.2,
+      "n_bottomed_out": 1,
+      "stroke_max_m": 0.8002,
+      "outcome_counts": {
+        "landed": 418,
+        "tipped": 77,
+        "timeout": 4,
+        "failed": 1
+      }
+    },
+    {
+      "seed": 2026,
+      "n_trials": 500,
+      "failure_rate_pct": 19.6,
+      "corr_failed_touchdown_slope_r": 0.3358642621989528,
+      "corr_failed_touchdown_slope_p": 1.1943659057071982e-14,
+      "failure_touchdown_signal_ok": true,
+      "corr_failed_spawn_slope_r": 0.08337139951677996,
+      "corr_failed_spawn_slope_p": 0.06248768807503651,
+      "corr_force_touchdown_slope_r": 0.03182815117880153,
+      "corr_force_spawn_slope_r": 0.047189970175083536,
+      "corr_force_drift_r": 0.6030366789001425,
+      "signal_r_threshold": 0.2,
+      "n_bottomed_out": 0,
+      "stroke_max_m": 0.751,
+      "outcome_counts": {
+        "landed": 402,
+        "tipped": 92,
+        "timeout": 6
+      }
+    }
+  ]
+}

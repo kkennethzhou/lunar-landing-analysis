@@ -2,123 +2,33 @@
 
 ## 1. Imagery
 
-40 LROC Narrow Angle Camera EDR strips were requested from the NASA PDS archive. 38 came back. All are Left NAC (`LE`) products from 2011-2020.
+40 LROC Narrow Angle Camera EDR strips were requested from the NASA PDS archive. 38 came back. All are Left NAC (`LE`) products from 2011–2020. NAC is a pushbroom line scanner, so each scanline has a different camera centre (see [colmap-failure.md](colmap-failure.md)).
 
-Each strip is up to 2,532 by 52,224 px (about 132 MP) in the 2x crosstrack summation mode. NAC is a pushbroom line scanner. It builds the image one line at a time as the orbiter moves, so each scanline has its own camera centre. That is why step 2 failed.
+## 2. Procedural & external DEM terrain
 
-PDS3 files are a text header and then raw pixels. The pixel offset is:
+Baseline procedural terrain: `128 × 128` vertices at `1 m` spacing (`127 m × 127 m`), combining 4 sinusoidal octaves, 7 craters (parabolic/Gaussian bowl + ejecta rim), and 4 boulders (`nominal` relief `4.44 m`; `harsh` relief `8.77 m`; per-cell gradient slopes: nominal mean `6.46°`, p95 `12.73°`, max `27.77°`).
 
-```
-offset = (^IMAGE - 1) * RECORD_BYTES
-```
+Terrain contact uses `<hfield>` (`<geom type="mesh">` collides against the convex hull, erasing craters by up to `4.10 m`, `docs/convex_gap.json`). Baseline presets encode height as 8-bit PNG (`1.74 cm` step); `dem_loader.py` also supports importing `.npy`/`.npz`, ESRI `.asc`/`.grd`, float/int GeoTIFF, NASA PDS3 `.img` DTMs, and a power-law crater SFD preset (`lunar_sfd`) into unquantized MuJoCo binary `float32` `.bin` heightfields (`< 1e-4 m` vertical error).
 
-Pixels are 16-bit little-endian, contrast-stretched at the 2nd and 98th percentile into an 8-bit PNG.
+Per-step altitude and foot-clearance queries use `_HFieldSampler`, reproducing MuJoCo's triangle split identically (`< 1e-11 m` vs `mj_ray`) without calling `mj_forward` per step.
 
-## 2. Why COLMAP failed
+## 3. Lander
 
-3 of 38 images registered. The model had one 3D point. The writeup is [colmap-failure.md](colmap-failure.md).
+- Mass: `1,000.000 kg` subtree (`590 kg` bus, `200 kg` tank, `50 kg` engine, `4 × 30 kg` struts, `4 × 10 kg` feet), inertia derived from geoms.
+- Gravity: `-1.62 m/s^2`; timestep `0.002 s`.
+- Legs: 4 independent slide joints (`axis="0 0 1"`, `0.8 m` stroke, `3,000 N/m` stiffness, `1,200 N·s/m` damping; parked flat sag `0.113 m`). Adjacent feet are `4.0 m` apart.
+- Strut load readout (`get_strut_forces()`):
+  - **Published `v0.4.0` definition:** `abs(qfrc_passive[adr] + qfrc_constraint[adr])` (`6.0–23.4 kN`, included ground contact solver impulses).
+  - **New post-`v0.4.0` definition (`BLOCKING-3` fix):** sums passive spring-damper force with compressive upper-stop `mjCNSTR_LIMIT_JOINT` reactions only via `mj_mulJacTVec`, excluding `mjCNSTR_CONTACT_*` contact impulses and airborne lower-stop tension (`1.68–6.11 kN`, mean `3.73 kN`).
+- Engine: `5,000 N` max vertical actuator (`vz_target(agl) = -sqrt(v_td^2 + 2*a*agl)` below `25 m` AGL, feed-forward + PD, ramping to zero over `0.2 s` after `>= 3` feet contact).
+- Opt-in isolated physics variants (`physics_variants.py`): engine-bell contact geometry (`contype=1`), active 3-axis attitude + horizontal-velocity RCS damping (`2.8%` failure), and irreversible crushable honeycomb struts (`k_e = 10,000 N/m`, `1,800 N` crush plateau—deliberately below the baseline legs' `~3.73 kN` nominal operating load, causing `84` bottom-outs and `49.2%` failure as a crush-threshold sensitivity test rather than a drop-in improvement).
 
-1. Pushbroom geometry does not fit COLMAP's pinhole model (one centre of projection per image).
-2. The strips do not overlap. They span 2011-2020 and different orbits, so the footprints and sun angles differ.
-3. `--data_type video` assumes short-baseline frames in order.
+## 4. Monte Carlo & Validation
 
-Only `LE` products were downloaded. The left/right NAC pair is the stereo geometry, and that pair was never requested.
+Published `v0.4.0` (`docs/summary_stats.json`, `figures/optimal_landing_zones.png`) used `GRID_MARGIN = 15 m` (`15–112 m` spawn box, `97 × 97 m`; `19.0%` failed: `405` landed, `91` tipped, `4` timeout).
 
-## 3. Procedural terrain
+In the **new post-`v0.4.0` campaign** (`docs/campaign_v05/`), `GRID_MARGIN = 25 m` narrows the spawn box to `[25, 102]^2` m (`77 × 77 m`), preventing ~22 m horizontal drifts (`vx, vy` in `±2.3 m/s`) from exiting `[0, 127] m` (`0/2,000` out-of-world touchdowns across seeds `42, 7, 123, 2026`). Each trial draws initial tilt (`0–2°`), spin (`±0.02 rad/s`), friction multiplier (`0.7–1.3`), and touchdown speed target (`1.0–2.3 m/s`), logging all draws and pre-impact kinematics to CSV.
 
-128 by 128 vertices at 1 m spacing, so 127 m by 127 m.
+Safe landing in the new campaign requires engine cutoff finished, `>= 2` feet carrying `>= 80%` lunar weight (`1,296 N`), and quiet linear (`|vz| < 0.02`, `|vx|, |vy| < 0.05 m/s`) / angular (`< 0.05 rad/s`) velocities for `150` consecutive steps (`0.3 s`), eliminating false timeouts on two-diagonal-foot static rests (`422` landed, `78` tipped, `0` timeout, `15.6%` failed). Failures occur on tilt `> 15°`, strut force `> 50 kN`, stroke `>= 0.8 m`, or smoothed body acceleration `> 10 g`.
 
-```
-Z(x, y) = sum of sinusoidal octaves - sum of craters + sum of boulders
-```
-
-Four octaves (broad undulation, medium ridges, fine texture), seven craters, four boulders. Craters are an inverted Gaussian basin plus an annular rim. An earlier difference of two centred Gaussians made a rim of only 0.034 times depth (6.9 cm on the deepest crater) and cut the centre depth to 0.75 times the parameter.
-
-Slopes below are per-cell gradients, not `relief/width`.
-
-| Statistic | Value |
-|---|---|
-| Relief | 4.44 m |
-| Mean slope | 6.46° |
-| Median | 5.94° |
-| p95 | 12.73° |
-| Max | 27.77° |
-| Cells steeper than 5° | 63.4% |
-| Cells steeper than 15° | 3.4% |
-
-`relief / width = 4.44/127` is about 2°. That is the tilt of the whole patch, and it understates the cell slopes by about 3x.
-
-Contact uses `<hfield>`, not `<geom type="mesh">`. MuJoCo mesh collision uses the convex hull, which covers the craters while the render still shows them. `python -m lunar_lander.convex_gap` writes `docs/convex_gap.json`.
-
-The heightfield file is an 8-bit PNG. Pixel 0 is z = 0 and pixel 255 is the full relief, so the vertical step is relief/255 (about 1.7 cm on the 4.44 m grid). That quantized surface is what the contact solver sees.
-
-## 4. Lander
-
-| Parameter | Value |
-|---|---|
-| Total mass | 1,000 kg (checked when the model is built) |
-| Gravity | 1.62 m/s^2 |
-| Timestep | 0.002 s |
-| Legs | 4 independent spring-dampers, spherical feet |
-| Stroke | 0.8 m |
-| Engine | one actuator, 5 kN max |
-
-There is no `<inertial>` element. One of those had been overriding the geom masses.
-
-The legs have to meet two constraints:
-
-- Static: `405 N / k <= 0.2 * 0.8 m`, so `k >= 2,500 N/m`
-- Dynamic: solve `2k*x^2 - W*x - KE = 0` at 1.5 m/s, with `x <= 0.6 m`
-
-Shipped stiffness is 3,000 N/m. Damping is 1,200 N s/m. The slide axis is `0 0 1`: positive q compresses the leg. The old 320 N/m spring, on a downward axis, could not hold the lander inside the stroke. See BLOCKING-1 in [known-issues.md](known-issues.md).
-
-## 5. Descent control
-
-Target speed is 1.5 m/s at touchdown:
-
-```
-v_target(agl) = -sqrt(v_touchdown^2 + 2*a*agl)    for agl < 25 m
-v_target(agl) = -10 m/s                            otherwise
-```
-
-Control is PD on velocity error plus feed-forward `m*(g + a_ff)`. PD alone lagged the ramp under a constant gravity bias and arrived at 2.6-2.8 m/s. The feed-forward term closes that.
-
-Once three feet are in contact, thrust ramps to zero over 0.2 s. The earlier controller left the hover feed-forward on, so the legs never carried the weight (BLOCKING-2).
-
-## 6. Monte Carlo
-
-500 trials, `seed = 42`. Each trial draws spawn position (uniform on 15-112 m), horizontal drift (up to 2.3 m/s per axis), initial tilt, initial angular velocity, terrain friction, and a touchdown speed target (1.0-2.3 m/s).
-
-A trial fails on tilt over 15°, leg force over 50 kN, stroke at the 0.8 m limit, or body acceleration over 10 g.
-
-A landing counts if at least 3 footpads stay in contact above 1 N for 150 consecutive steps, with `|vz| < 0.02` m/s and `|vx|`, `|vy| < 0.05` m/s.
-
-From `docs/summary_stats.json`, the same file the pipeline writes to `output/summary_stats.json`: 405 landed, 91 tipped, 4 timeouts (19.0% not landed). Peak stroke 0.797 m. No trial exceeded the acceleration limit.
-
-`python -m lunar_lander.compare_roughness` reruns a shorter campaign on a deeper crater field and writes `docs/roughness_comparison.json`. It does not replace the 500-trial result. The approved OPEN-1 follow-up (touchdown logging, 500-trial harsh campaign, low-drift control) is `python -m lunar_lander.open1_campaigns`; methods are in [open1_experiment.md](open1_experiment.md).
-
-Adjacent feet are 4.0 m apart in the MJCF.
-
-## 7. Site selection
-
-Nadaraya-Watson kernel regression, a local weighted mean:
-
-```
-force_field = gaussian_filter(force_sum, sigma) / gaussian_filter(count, sigma)
-```
-
-Cells under 5 effective samples are masked. The recommendation is the minimum of what remains. Sigma is 8 cells, 3.90 m, over the 97 m by 97 m spawn window.
-
-An earlier version accumulated with `+=`, so three ordinary trials beat one good one. Removing the force data only moved that answer by 2.2 m.
-
-## 8. Validation
-
-The script runs these and writes a verdict:
-
-1. Signal. `corr(force, slope)` and the partial correlation controlling for horizontal drift. Below `|r| = 0.2` the map has no terrain information.
-2. Whether failures track slope.
-3. How far the recommended site moves when every force is replaced by a constant. Inconclusive if the signal test already failed.
-4. Bootstrap. 1000 resamples. Spread of the recommended coordinate.
-5. Bottom-out. Fails if any leg reached its stroke limit.
-
-On the stored campaign the signal and bootstrap checks fail. See OPEN-1 in [known-issues.md](known-issues.md).
+Spatial fields use Nadaraya-Watson kernel regression with `mode="constant", cval=0.0` boundaries (avoiding border-reflection inflation) masked at `effective_n >= 5.0`. For touchdown failure maps (`failure_map.py`, `[0, 127] m` full terrain), conservative Beta-binomial 95% upper confidence bounds and bootstrap / cross-seed Jaccard IoU (`<5%` safe, `>25%` hazard) serve as a **spatial stability check** alongside historical `v0.4.0` (`55.0 m` spread, `97 m` box); neither the force-map argmin `(91.55, 35.83) m` nor the UCB argmin `(70.84, 75.31) m` is treated as a recommended landing site. Nested L2 logistic regression (`risk_model.py`) evaluates 5-fold stratified CV ROC-AUC across M1 (approach, where `touchdown_tilt_deg` is attitude at first contact), M2 (terrain), M3 (adding terrain lifts pooled AUC `0.728 -> 0.852`, `+0.124`), and M4 (adding `upslope_vel_mps = v_h · grad H` adds `+0.002` to `0.854`), with `touchdown_local_roughness_m` carrying the terrain effect while conditional `touchdown_slope_deg` flips sign (`OR < 1`).

@@ -61,7 +61,9 @@ from lunar_lander.terrain_metrics import (
     row_has_touchdown,
     sample_grid,
     spawn_touchdown_offset_m,
+    touchdown_in_world,
     touchdown_xy,
+    upslope_velocity,
 )
 
 STROKE_LIMIT_M = 0.8
@@ -108,6 +110,30 @@ def _pointbiserial_safe(failed, slopes):
         return float("nan"), float("nan")
     r, p = stats.pointbiserialr(failed, slopes)
     return float(r), float(p)
+
+
+def partial_corr_multi(x, y, controls):
+    """Partial correlation of x and y controlling for multiple covariates via OLS."""
+    valid_cols = [np.asarray(c, dtype=float) for c in controls if np.std(c) > 1e-12]
+    if not valid_cols:
+        return _pearson_safe(x, y)
+    if len(x) < len(valid_cols) + 3 or np.std(x) == 0 or np.std(y) == 0:
+        return float("nan"), float("nan")
+    design = np.column_stack([np.ones(len(x)), *valid_cols])
+    bx, *_ = np.linalg.lstsq(design, x, rcond=None)
+    by, *_ = np.linalg.lstsq(design, y, rcond=None)
+    return _pearson_safe(x - design @ bx, y - design @ by)
+
+
+def ols_r2(y, features):
+    """OLS R^2 of y explained by non-constant feature columns."""
+    valid_cols = [np.asarray(c, dtype=float) for c in features if np.std(c) > 1e-12]
+    if not valid_cols or len(y) < len(valid_cols) + 2 or np.var(y) == 0:
+        return float("nan")
+    design = np.column_stack([np.ones(len(y)), *valid_cols])
+    beta, *_ = np.linalg.lstsq(design, y, rcond=None)
+    resid = y - design @ beta
+    return float(1.0 - np.var(resid) / np.var(y))
 
 
 def drift_quartile_bins(rows, H, slope_deg):
@@ -423,6 +449,55 @@ def run_validation(
         print(f"    {name}: {'HIT' if ok else 'miss'}")
     print(f"  OPEN-1 aggregate: {'HIT' if open1_signal_ok else 'NULL (no condition met)'}")
 
+    # [1f] Approach covariates & directional slope (logged RNG draws & impact kinematics)
+    n_td_oow = sum(1 for r in rows if not touchdown_in_world(r)) if has_touchdown else None
+    has_approach_cols = bool(rows) and rows[0].get("touchdown_vz_target") not in ("", None)
+    r_force_vz = p_force_vz = float("nan")
+    r_stroke_vz = p_stroke_vz = float("nan")
+    r_spawn_app = p_spawn_app = float("nan")
+    r_td_app = p_td_app = float("nan")
+    r2_force = float("nan")
+    r2_stroke = float("nan")
+    r_fail_up = p_fail_up = float("nan")
+    r_force_up = p_force_up = float("nan")
+
+    print("\n[1f] Approach covariates & directional slope:")
+    if n_td_oow is not None:
+        print(f"    touchdowns outside [0, 127] m: {n_td_oow}/{n_total}")
+
+    if has_approach_cols and len(safe_rows) >= 5:
+        safe_strokes = np.array([float(r["peak_stroke_m"]) for r in safe_rows])
+        td_vz_t = np.array([float(r["touchdown_vz_target"]) for r in safe_rows])
+        r_force_vz, p_force_vz = _pearson_safe(forces, td_vz_t)
+        r_stroke_vz, p_stroke_vz = _pearson_safe(safe_strokes, td_vz_t)
+        r_spawn_app, p_spawn_app = partial_corr_multi(forces, slopes_at, [v_horiz, td_vz_t])
+        if has_touchdown:
+            td_slopes_arr = np.array([sample_grid(slope_deg, *touchdown_xy(r)) for r in safe_rows])
+            r_td_app, p_td_app = partial_corr_multi(forces, td_slopes_arr, [v_horiz, td_vz_t])
+
+        feat_cols = [v_horiz, td_vz_t]
+        for col in ("friction_scale", "init_tilt_deg"):
+            if rows[0].get(col) not in ("", None):
+                feat_cols.append(np.array([float(r[col]) for r in safe_rows]))
+        r2_force = ols_r2(forces, feat_cols)
+        r2_stroke = ols_r2(safe_strokes, feat_cols)
+        print(f"    corr(force, td_vz_target)               r={r_force_vz:+.4f}  p={p_force_vz:.4g}")
+        print(f"    corr(stroke, td_vz_target)              r={r_stroke_vz:+.4f}  p={p_stroke_vz:.4g}")
+        print(f"    approach OLS R^2 (force / stroke)       {r2_force:.3f} / {r2_stroke:.3f}")
+        print(f"    partial(force ~ spawn_slope | approach) r={r_spawn_app:+.4f}  p={p_spawn_app:.4g}")
+        if has_touchdown:
+            print(f"    partial(force ~ td_slope | approach)    r={r_td_app:+.4f}  p={p_td_app:.4g}")
+
+    if has_touchdown:
+        grad_xy = tuple(reversed(np.gradient(H, 1.0)))  # (gx, gy)
+        all_up = np.array([upslope_velocity(H, r, grad_xy=grad_xy) for r in rows])
+        r_fail_up, p_fail_up = _pointbiserial_safe(failed, all_up)
+        print(f"    corr(failed, upslope_vel)               r={r_fail_up:+.4f}  p={p_fail_up:.4g}")
+        if len(safe_rows) >= 3:
+            safe_up = np.array([upslope_velocity(H, r, grad_xy=grad_xy) for r in safe_rows])
+            r_force_up, p_force_up = _pearson_safe(forces, safe_up)
+            print(f"    corr(force, upslope_vel)                r={r_force_up:+.4f}  p={p_force_up:.4g}")
+
     # 2. Density-confound test
     real_x, real_y = recommended_site(xs, ys, forces)
     const_x, const_y = recommended_site(xs, ys, np.ones_like(forces))
@@ -542,6 +617,21 @@ def run_validation(
         bootstrap_ok=bootstrap_ok,
         overall_ok=bool(overall_ok),
         adjacent_foot_spacing_m=4.0,
+        n_touchdown_out_of_world=n_td_oow,
+        corr_force_td_vz_target_r=float(r_force_vz),
+        corr_force_td_vz_target_p=float(p_force_vz),
+        corr_stroke_td_vz_target_r=float(r_stroke_vz),
+        corr_stroke_td_vz_target_p=float(p_stroke_vz),
+        partial_corr_force_spawn_slope_given_approach_r=float(r_spawn_app),
+        partial_corr_force_spawn_slope_given_approach_p=float(p_spawn_app),
+        partial_corr_force_touchdown_slope_given_approach_r=float(r_td_app),
+        partial_corr_force_touchdown_slope_given_approach_p=float(p_td_app),
+        approach_r2_force=float(r2_force),
+        approach_r2_stroke=float(r2_stroke),
+        corr_failed_upslope_vel_r=float(r_fail_up),
+        corr_failed_upslope_vel_p=float(p_fail_up),
+        corr_force_upslope_vel_r=float(r_force_up),
+        corr_force_upslope_vel_p=float(p_force_up),
     )
     stats_path.parent.mkdir(parents=True, exist_ok=True)
     with open(stats_path, "w") as f:
@@ -574,6 +664,17 @@ def run_validation(
             bottom_out_ok=out["bottom_out_ok"],
             validation_overall_ok=out["overall_ok"],
         )
+        for key in (
+            "n_touchdown_out_of_world",
+            "corr_force_td_vz_target_r",
+            "partial_corr_force_touchdown_slope_given_approach_r",
+            "approach_r2_force",
+            "approach_r2_stroke",
+            "corr_failed_upslope_vel_r",
+            "corr_failed_upslope_vel_p",
+        ):
+            if out[key] is not None:
+                merge_kwargs[key] = out[key]
         if summary_path is not None:
             merge_summary_stats(merge_kwargs, path=Path(summary_path))
             print(f"Merged into {summary_path}")
@@ -588,7 +689,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Validate Monte Carlo landing results")
     parser.add_argument("--csv", type=Path, default=None,
                         help="results CSV (default: paths.RESULTS_CSV)")
-    parser.add_argument("--preset", default="nominal", choices=("nominal", "harsh"),
+    parser.add_argument("--preset", default="nominal", choices=("nominal", "harsh", "lunar_sfd"),
                         help="heightmap preset the campaign used (default: nominal)")
     parser.add_argument("--stats-out", type=Path, default=None,
                         help="validation_stats.json path")

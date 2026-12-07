@@ -14,8 +14,10 @@ Each trial:
     are not contact coordinates)
 """
 
+import concurrent.futures
 import csv
 import math
+import os
 
 import mujoco
 import numpy as np
@@ -32,7 +34,8 @@ MAX_STEPS    = 12000       # 12000 x 0.002 s = 24 s max per trial
 SPAWN_HEIGHT = 30.0        # metres above terrain  (matches generator)
 TIP_THRESH   = math.radians(15)
 VEL_RANGE    = 2.3         # m/s horizontal kick (±), widened from 1.5
-GRID_MARGIN  = 15          # stay this many metres from terrain edge
+# Max drift (~2.3 m/s * ~9.5 s ~= 22 m) + 2 m half-span stays inside [0, 127].
+GRID_MARGIN  = 25          # stay this many metres from terrain edge
 
 # Phase 7: envelope widening
 # A 100%-success Monte Carlo can't discriminate between landing sites (see
@@ -133,13 +136,59 @@ def terrain_z_at(model, data, x, y):
     hit = mujoco.mj_ray(model, data, pos, vec, _TERRAIN_GROUP_FILTER, 1, -1, geom_out)
     return (200.0 - hit) if hit >= 0 else 0.0
 
+
+class _HFieldSampler:
+    """Fast exact terrain lookup matching MuJoCo's hfield triangle split.
+
+    Reads the static ``ground_col`` heightfield array once so per-step AGL and
+    foot-clearance queries avoid calling ``mj_forward`` + ``mj_ray`` 5x/step.
+    """
+
+    def __init__(self, model, data=None):
+        gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ground_col")
+        if gid < 0 or model.geom_type[gid] != mujoco.mjtGeom.mjGEOM_HFIELD:
+            raise ValueError("model lacks an hfield geom named 'ground_col'")
+        # Populate geom_xpos via mj_kinematics on a scratch MjData so callers
+        # passing a freshly reset/allocated `data` never read zeroed geom_xpos.
+        tmp = mujoco.MjData(model)
+        mujoco.mj_kinematics(model, tmp)
+        hfid = int(model.geom_dataid[gid])
+        self.nrow = int(model.hfield_nrow[hfid])
+        self.ncol = int(model.hfield_ncol[hfid])
+        adr = int(model.hfield_adr[hfid])
+        sx, sy, sz, _ = model.hfield_size[hfid]
+        gx0, gy0, gz0 = tmp.geom_xpos[gid]
+        self.hdata = (
+            model.hfield_data[adr : adr + self.nrow * self.ncol].reshape(self.nrow, self.ncol) * sz
+            + gz0
+        )
+        self.x0 = float(gx0 - sx)
+        self.y0 = float(gy0 - sy)
+        self.dx = float((2.0 * sx) / (self.ncol - 1))
+        self.dy = float((2.0 * sy) / (self.nrow - 1))
+
+    def z_at(self, x: float, y: float) -> float:
+        fx = (x - self.x0) / self.dx
+        fy = (y - self.y0) / self.dy
+        if fx < 0.0 or fx > self.ncol - 1 or fy < 0.0 or fy > self.nrow - 1:
+            return 0.0
+        c = min(int(fx), self.ncol - 2)
+        r = min(int(fy), self.nrow - 2)
+        u = fx - c
+        v = fy - r
+        h = self.hdata
+        if u >= v:
+            return float(h[r, c] * (1.0 - u) + h[r, c + 1] * (u - v) + h[r + 1, c + 1] * v)
+        return float(h[r, c] * (1.0 - v) + h[r + 1, c] * (v - u) + h[r + 1, c + 1] * u)
+
+
 LEG_JOINTS = ["leg1_slide", "leg2_slide", "leg3_slide", "leg4_slide"]
 FOOT_GEOMS = {"foot1", "foot2", "foot3", "foot4"}
 BASE_FOOT_FRICTION = 0.9   # matches lunar_world.xml's foot geom friction[0]
 LEG_TO_FOOT = {"leg1_slide": "foot1", "leg2_slide": "foot2",
                "leg3_slide": "foot3", "leg4_slide": "foot4"}
 
-def get_contact_forces(model, data):
+def get_contact_forces(model, data, foot_id_to_name=None, cf_buf=None):
     """
     Sum raw contact normal forces on each foot geom. Kept only as a
     labelled comparison column: on a bottomed-out leg this measures the
@@ -147,28 +196,75 @@ def get_contact_forces(model, data):
     load the landing gear carries. See get_strut_forces for the real one.
     """
     forces = {n: 0.0 for n in FOOT_GEOMS}
+    if data.ncon == 0:
+        return forces
+    cf = np.zeros(6) if cf_buf is None else cf_buf
     for i in range(data.ncon):
         c = data.contact[i]
-        cf = np.zeros(6)
         mujoco.mj_contactForce(model, data, i, cf)
-        normal_force = abs(cf[0])
-        g1 = model.geom(c.geom1).name
-        g2 = model.geom(c.geom2).name
+        normal_force = abs(float(cf[0]))
+        if foot_id_to_name is not None:
+            g1 = foot_id_to_name.get(c.geom1)
+            g2 = foot_id_to_name.get(c.geom2)
+        else:
+            g1 = model.geom(c.geom1).name
+            g2 = model.geom(c.geom2).name
         if g1 in forces:
             forces[g1] += normal_force
         if g2 in forces:
             forces[g2] += normal_force
     return forces
 
-def get_strut_forces(model, data, dof_adrs):
+def get_strut_forces(
+    model,
+    data,
+    dof_adrs,
+    limit_qfrc_buf=None,
+    qpos_adrs=None,
+    include_applied: bool = False,
+):
+    """Physical axial compressive load carried by each leg strut (N).
+
+    Sums the passive spring-damper force (``qfrc_passive``) and only the
+    compressive upper-stop joint-limit reaction (``mjCNSTR_LIMIT_JOINT``,
+    negative along the ``0 0 1`` compression slide axis) at each slide DOF.
+    When ``include_applied`` is True, also includes ``qfrc_applied`` (used
+    for crushable-honeycomb strut force injection).
+
+    ``data.qfrc_constraint`` cannot be added directly: in MuJoCo it sums every
+    constraint projected onto the DOF, including ``mjCNSTR_CONTACT_*``
+    ground-foot contact impulses, which makes the reading track contact
+    ``solref`` (~10x variation) even when no leg bottoms out. Lower-stop
+    (``q = 0``) extension reactions (positive along the slide axis) are also
+    excluded because they come from airborne leg inertia pulled upward by the
+    bus, not landing compression.
     """
-    Physical axial load carried by each leg strut: passive (spring+damper)
-    force plus constraint force (joint-limit reaction when bottomed out),
-    at the slide joint's DOF. This is what the landing gear actually
-    carries, independent of contact-solver stiffness.
-    """
-    return {name: abs(data.qfrc_passive[adr] + data.qfrc_constraint[adr])
-            for name, adr in dof_adrs.items()}
+    has_upper_limit = False
+    need_limit_check = (
+        data.nefc > 0
+        and (qpos_adrs is None or any(data.qpos[qa] > 0.75 for qa in qpos_adrs.values()))
+    )
+    if need_limit_check:
+        lim_force = np.where(
+            data.efc_type == int(mujoco.mjtConstraint.mjCNSTR_LIMIT_JOINT),
+            data.efc_force,
+            0.0,
+        )
+        if np.any(lim_force):
+            limit_qfrc = np.zeros(model.nv) if limit_qfrc_buf is None else limit_qfrc_buf
+            limit_qfrc.fill(0.0)
+            mujoco.mj_mulJacTVec(model, data, limit_qfrc, lim_force)
+            has_upper_limit = True
+    out = {}
+    for name, adr in dof_adrs.items():
+        # Slide axis is +Z (compression). Spring, damper during compression,
+        # and the upper bottom-out stop (q >= 0.8) all act in -Z on the leg
+        # (pushing the bus in +Z), so compressive load is -(passive + upper_limit).
+        upper_limit = min(0.0, float(limit_qfrc[adr])) if has_upper_limit else 0.0
+        applied = float(data.qfrc_applied[adr]) if include_applied else 0.0
+        comp_load = -(float(data.qfrc_passive[adr]) + applied + upper_limit)
+        out[name] = max(0.0, comp_load)
+    return out
 
 def get_strokes(data, qpos_adrs):
     return {name: float(data.qpos[adr]) for name, adr in qpos_adrs.items()}
@@ -190,7 +286,11 @@ ENGINE_MAX_THRUST = 5000.0
 def run_trial(model, data, x, y, vx, vy,
               tilt_axis=(0.0, 0.0), tilt_deg=0.0,
               wx=0.0, wy=0.0, wz=0.0,
-              friction_scale=1.0, touchdown_vz_target=None):
+              friction_scale=1.0, touchdown_vz_target=None,
+              hf_sampler=None,
+              check_belly_contact: bool = False,
+              rcs_control: bool = False,
+              leg_mode: str = "spring"):
     """
     Reset lander to (x, y, terrain_z + SPAWN_HEIGHT) with velocity (vx, vy, 0),
     optional initial tilt (tilt_axis, tilt_deg), optional initial angular
@@ -207,7 +307,18 @@ def run_trial(model, data, x, y, vx, vy,
     """
     mujoco.mj_resetData(model, data)
 
-    tz = terrain_z_at(model, data, x, y)
+    if hf_sampler is None:
+        try:
+            hf_sampler = _HFieldSampler(model, data)
+        except ValueError:
+            hf_sampler = None
+
+    def _z_at(qx, qy):
+        if hf_sampler is not None:
+            return hf_sampler.z_at(qx, qy)
+        return terrain_z_at(model, data, qx, qy)
+
+    tz = _z_at(x, y)
     spawn_z = tz + SPAWN_HEIGHT
 
     data.qpos[0] = x
@@ -253,9 +364,42 @@ def run_trial(model, data, x, y, vx, vy,
         qpos_adrs[jname] = model.jnt_qposadr[jid]
 
     foot_geom_ids = {n: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, n) for n in FOOT_GEOMS}
+    foot_id_to_name = {gid: n for n, gid in foot_geom_ids.items()}
+    cf_buf = np.zeros(6)
+    limit_qfrc_buf = np.zeros(model.nv)
     FOOT_RADIUS = 0.12
 
-    def foot_clearance(model, data):
+    ground_gid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "ground_col")
+    belly_gids = {
+        gid
+        for gid in (
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "engine"),
+            mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_GEOM, "bus"),
+        )
+        if gid >= 0
+    }
+    lander_bid = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_BODY, "lander_base")
+    rcs_act_ids = (
+        {
+            aname: mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_ACTUATOR, aname)
+            for aname in ("rcs_fx", "rcs_fy", "rcs_tx", "rcs_ty", "rcs_tz")
+        }
+        if rcs_control
+        else {}
+    )
+    if rcs_control and any(aid < 0 for aid in rcs_act_ids.values()):
+        raise ValueError("rcs_control=True requires RCS actuators in the MJCF")
+    if leg_mode not in ("spring", "honeycomb"):
+        raise ValueError(f"unknown leg_mode {leg_mode!r}")
+
+    # Crushable honeycomb parameters (elastic-perfectly-plastic strut absorber)
+    hc_ke = 10_000.0
+    hc_fcrush = 1800.0
+    hc_qy = hc_fcrush / hc_ke
+    q_plastic = {jname: 0.0 for jname in LEG_JOINTS}
+    use_applied_strut = leg_mode == "honeycomb"
+
+    def foot_clearance():
         """
         Minimum ground clearance of any footpad (foot bottom above local
         terrain). Used as the descent controller's altitude reference
@@ -267,7 +411,7 @@ def run_trial(model, data, x, y, vx, vy,
         best = None
         for gid in foot_geom_ids.values():
             fx, fy, fz = data.geom_xpos[gid]
-            tz_foot = terrain_z_at(model, data, fx, fy)
+            tz_foot = _z_at(fx, fy)
             clearance = (fz - FOOT_RADIUS) - tz_foot
             if best is None or clearance < best:
                 best = clearance
@@ -282,12 +426,13 @@ def run_trial(model, data, x, y, vx, vy,
     outcome  = "timeout"
     fail_reason = ""
 
-    VEL_WINDOW    = 150
-    STABLE_VZ     = 0.02
-    vz_history    = []
-    feet_down_run = 0     # consecutive-step counter for >=3 feet in contact
-    ACCEL_WINDOW  = 10     # ~20 ms smoothing window for peak_accel_g
-    accel_history = []
+    VEL_WINDOW       = 150
+    STABLE_VZ        = 0.02
+    STABLE_ANGVEL    = 0.05
+    MIN_SETTLE_FORCE = 0.8 * HOVER_THRUST
+    settle_run       = 0
+    ACCEL_WINDOW     = 10     # ~20 ms smoothing window for peak_accel_g
+    accel_history    = []
 
     prev_vz_err = 0.0
     dt = model.opt.timestep
@@ -307,22 +452,31 @@ def run_trial(model, data, x, y, vx, vy,
     TOUCHDOWN_RAMP_S = 0.2
     ramp_steps = max(1, round(TOUCHDOWN_RAMP_S / dt))
     steps_since_touchdown = None
-    contact_forces = get_contact_forces(model, data)
+    contact_forces = get_contact_forces(model, data, foot_id_to_name=foot_id_to_name, cf_buf=cf_buf)
 
     # OPEN-1: spawn (x, y) is not the contact site. With no horizontal
     # thruster, drift up to VEL_RANGE over a ~10 s descent can put the
-    # vehicle tens of metres away. Capture body + foot XY at first
-    # contact (>=1 foot > 1 N); fall back to final pose if never contacted.
+    # vehicle tens of metres away. Capture body + foot XY and pre-impact
+    # velocity at first contact (>=1 foot > 1 N); fall back to final pose.
     touchdown_logged = False
     touchdown_x = float(data.qpos[0])
     touchdown_y = float(data.qpos[1])
+    touchdown_vx = float(data.qvel[0])
+    touchdown_vy = float(data.qvel[1])
+    touchdown_vz = float(data.qvel[2])
+    touchdown_tilt_deg = math.degrees(quat_to_tilt(data.qpos[3:7]))
     foot_xy = {n: (float(data.geom_xpos[gid][0]), float(data.geom_xpos[gid][1]))
                for n, gid in foot_geom_ids.items()}
 
-    def _capture_touchdown_pose():
+    def _capture_touchdown_pose(vx_val, vy_val, vz_val, tilt_deg_val):
         nonlocal touchdown_x, touchdown_y, foot_xy, touchdown_logged
+        nonlocal touchdown_vx, touchdown_vy, touchdown_vz, touchdown_tilt_deg
         touchdown_x = float(data.qpos[0])
         touchdown_y = float(data.qpos[1])
+        touchdown_vx = float(vx_val)
+        touchdown_vy = float(vy_val)
+        touchdown_vz = float(vz_val)
+        touchdown_tilt_deg = float(tilt_deg_val)
         foot_xy = {
             n: (float(data.geom_xpos[gid][0]), float(data.geom_xpos[gid][1]))
             for n, gid in foot_geom_ids.items()
@@ -331,8 +485,10 @@ def run_trial(model, data, x, y, vx, vy,
 
     step = 0
     for step in range(MAX_STEPS):  # noqa: B007  read after the loop as the step count
+        mujoco.mj_kinematics(model, data)
+
         # AGL (body height above local terrain) for crash detection.
-        tz_here = terrain_z_at(model, data, data.qpos[0], data.qpos[1])
+        tz_here = _z_at(data.qpos[0], data.qpos[1])
 
         feet_down_now = sum(1 for f in contact_forces.values() if f > 1.0)
         if steps_since_touchdown is None and feet_down_now >= 3:
@@ -340,7 +496,7 @@ def run_trial(model, data, x, y, vx, vy,
 
         # Foot clearance (min over all 4 feet) drives the descent profile,
         # not body AGL: see foot_clearance() docstring.
-        clearance = foot_clearance(model, data)
+        clearance = foot_clearance()
         vz_target = vz_target_profile(clearance, vz_target_override)
         thrust, prev_vz_err = descent_thrust(data.qvel[2], vz_target, prev_vz_err, vz_target_prev, dt)
         vz_target_prev = vz_target
@@ -349,8 +505,38 @@ def run_trial(model, data, x, y, vx, vy,
             ramp_frac = max(0.0, 1.0 - steps_since_touchdown / ramp_steps)
             thrust *= ramp_frac
             steps_since_touchdown += 1
+        else:
+            ramp_frac = 1.0
 
         data.ctrl[engine_act] = thrust
+
+        if rcs_control:
+            R = data.xmat[lander_bid].reshape(3, 3)
+            f_lat_world = np.array([-400.0 * data.qvel[0], -400.0 * data.qvel[1], 0.0])
+            f_lat_body = R.T @ f_lat_world
+            e_tilt_world = np.array([R[1, 2], -R[0, 2], 0.0])
+            e_tilt_body = R.T @ e_tilt_world
+            tau_body = 1200.0 * e_tilt_body - 450.0 * data.qvel[3:6]
+            data.ctrl[rcs_act_ids["rcs_fx"]] = float(np.clip(f_lat_body[0], -800.0, 800.0)) * ramp_frac
+            data.ctrl[rcs_act_ids["rcs_fy"]] = float(np.clip(f_lat_body[1], -800.0, 800.0)) * ramp_frac
+            data.ctrl[rcs_act_ids["rcs_tx"]] = float(np.clip(tau_body[0], -600.0, 600.0)) * ramp_frac
+            data.ctrl[rcs_act_ids["rcs_ty"]] = float(np.clip(tau_body[1], -600.0, 600.0)) * ramp_frac
+            data.ctrl[rcs_act_ids["rcs_tz"]] = float(np.clip(tau_body[2], -600.0, 600.0)) * ramp_frac
+
+        if leg_mode == "honeycomb":
+            for jname in LEG_JOINTS:
+                q_val = float(data.qpos[qpos_adrs[jname]])
+                qp = q_plastic[jname]
+                if q_val - qp > hc_qy:
+                    qp = q_val - hc_qy
+                    q_plastic[jname] = qp
+                elastic = q_val - qp
+                f_hc = hc_ke * elastic if elastic > 0.0 else 0.0
+                data.qfrc_applied[dof_adrs[jname]] = -f_hc
+
+        pre_vx = float(data.qvel[0])
+        pre_vy = float(data.qvel[1])
+        pre_vz = float(data.qvel[2])
 
         mujoco.mj_step(model, data)
 
@@ -361,12 +547,35 @@ def run_trial(model, data, x, y, vx, vy,
             fail_reason = "tilt_exceeded"
             break
 
-        contact_forces = get_contact_forces(model, data)
-        strut_forces = get_strut_forces(model, data, dof_adrs)
+        contact_forces = get_contact_forces(model, data, foot_id_to_name=foot_id_to_name, cf_buf=cf_buf)
+        strut_forces = get_strut_forces(
+            model,
+            data,
+            dof_adrs,
+            limit_qfrc_buf=limit_qfrc_buf,
+            qpos_adrs=qpos_adrs,
+            include_applied=use_applied_strut,
+        )
         strokes = get_strokes(data, qpos_adrs)
 
         if not touchdown_logged and any(f > 1.0 for f in contact_forces.values()):
-            _capture_touchdown_pose()
+            _capture_touchdown_pose(pre_vx, pre_vy, pre_vz, math.degrees(tilt))
+
+        if check_belly_contact and ground_gid >= 0 and data.ncon > 0:
+            belly_hit = False
+            for ci in range(data.ncon):
+                c = data.contact[ci]
+                if (c.geom1 == ground_gid and c.geom2 in belly_gids) or (
+                    c.geom2 == ground_gid and c.geom1 in belly_gids
+                ):
+                    mujoco.mj_contactForce(model, data, ci, cf_buf)
+                    if abs(float(cf_buf[0])) > 1.0:
+                        belly_hit = True
+                        break
+            if belly_hit:
+                outcome = "failed"
+                fail_reason = "belly_or_engine_contact"
+                break
 
         for n in LEG_JOINTS:
             if strut_forces[n] > max_strut_force[n]:
@@ -383,7 +592,7 @@ def run_trial(model, data, x, y, vx, vy,
         # real bandwidth-limited accelerometer would report: averaging
         # over ACCEL_WINDOW steps (~20 ms) gives a physically meaningful
         # "g-load" instead of letting one timestep dominate the metric.
-        accel_mag = np.linalg.norm(data.qacc[0:3])
+        accel_mag = math.hypot(data.qacc[0], data.qacc[1], data.qacc[2])
         accel_history.append(accel_mag)
         if len(accel_history) > ACCEL_WINDOW:
             accel_history.pop(0)
@@ -413,29 +622,42 @@ def run_trial(model, data, x, y, vx, vy,
             fail_reason = "crashed"
             break
 
-        # Settle detection: >=3 feet down for VEL_WINDOW *consecutive* steps,
-        # not just at the current step (the original bug only windowed |vz|).
-        vz_history.append(abs(data.qvel[2]))
-        if len(vz_history) > VEL_WINDOW:
-            vz_history.pop(0)
-
+        # Settle detection: engine cutoff finished, >=2 feet carrying >=80%
+        # of lunar weight, and linear/angular velocities quiet for VEL_WINDOW
+        # consecutive steps. Avoids false timeouts when a statically rested
+        # lander sits on 2 diagonal feet with a 3rd foot flickering at ~1 N.
         feet_down = sum(1 for f in contact_forces.values() if f > 1.0)
-        if feet_down >= 3:
-            feet_down_run += 1
+        total_foot_contact = sum(contact_forces.values())
+        ang_speed = math.hypot(data.qvel[3], data.qvel[4], data.qvel[5])
+        thrust_off = (
+            steps_since_touchdown is not None
+            and steps_since_touchdown >= ramp_steps
+        )
+        if (
+            thrust_off
+            and feet_down >= 2
+            and total_foot_contact >= MIN_SETTLE_FORCE
+            and abs(data.qvel[2]) < STABLE_VZ
+            and abs(data.qvel[0]) < 0.05
+            and abs(data.qvel[1]) < 0.05
+            and ang_speed < STABLE_ANGVEL
+        ):
+            settle_run += 1
         else:
-            feet_down_run = 0
+            settle_run = 0
 
-        if (feet_down_run >= VEL_WINDOW
-                and len(vz_history) == VEL_WINDOW
-                and max(vz_history) < STABLE_VZ
-                and abs(data.qvel[0]) < 0.05
-                and abs(data.qvel[1]) < 0.05):
+        if settle_run >= VEL_WINDOW:
             outcome = "landed"
             fail_reason = ""
             break
 
     if not touchdown_logged:
-        _capture_touchdown_pose()
+        _capture_touchdown_pose(
+            float(data.qvel[0]),
+            float(data.qvel[1]),
+            float(data.qvel[2]),
+            math.degrees(quat_to_tilt(data.qpos[3:7])),
+        )
 
     peak_strut = max(max_strut_force.values())
     peak_contact = max(max_contact_force.values())
@@ -452,6 +674,10 @@ def run_trial(model, data, x, y, vx, vy,
         steps=step + 1,
         touchdown_x=touchdown_x,
         touchdown_y=touchdown_y,
+        touchdown_vx=touchdown_vx,
+        touchdown_vy=touchdown_vy,
+        touchdown_vz=touchdown_vz,
+        touchdown_tilt_deg=touchdown_tilt_deg,
         foot1_x=foot_xy["foot1"][0],
         foot1_y=foot_xy["foot1"][1],
         foot2_x=foot_xy["foot2"][0],
@@ -462,11 +688,71 @@ def run_trial(model, data, x, y, vx, vy,
         foot4_y=foot_xy["foot4"][1],
     )
 
+# Multiprocessing worker state
+
+_WORKER_MODEL = None
+_WORKER_DATA = None
+_WORKER_HF = None
+
+
+def _worker_init(xml_path_str: str):
+    global _WORKER_MODEL, _WORKER_DATA, _WORKER_HF
+    _WORKER_MODEL = mujoco.MjModel.from_xml_path(xml_path_str)
+    _WORKER_DATA = mujoco.MjData(_WORKER_MODEL)
+    try:
+        _WORKER_HF = _HFieldSampler(_WORKER_MODEL, _WORKER_DATA)
+    except ValueError:
+        _WORKER_HF = None
+
+
+def _worker_run_trial(task):
+    (
+        idx,
+        x,
+        y,
+        vx,
+        vy,
+        tilt_axis,
+        tilt_deg,
+        wx,
+        wy,
+        wz,
+        friction_scale,
+        td_vz,
+        check_belly_contact,
+        rcs_control,
+        leg_mode,
+    ) = task
+    res = run_trial(
+        _WORKER_MODEL,
+        _WORKER_DATA,
+        x,
+        y,
+        vx,
+        vy,
+        tilt_axis=tilt_axis,
+        tilt_deg=tilt_deg,
+        wx=wx,
+        wy=wy,
+        wz=wz,
+        friction_scale=friction_scale,
+        touchdown_vz_target=td_vz,
+        hf_sampler=_WORKER_HF,
+        check_belly_contact=check_belly_contact,
+        rcs_control=rcs_control,
+        leg_mode=leg_mode,
+    )
+    return idx, res
+
+
 # Main
 
 def run_campaign(model, n_trials=N_TRIALS, seed=42, csv_path=CSV_PATH,
                  progress=True, record_summary=True,
-                 zero_horizontal_velocity=False):
+                 zero_horizontal_velocity=False, workers=1, xml_path=None,
+                 check_belly_contact: bool = False,
+                 rcs_control: bool = False,
+                 leg_mode: str = "spring"):
     """Run the seeded descent Monte Carlo and return one dict per trial.
 
     The draw order matches the historical seed-42 campaign: positions, then
@@ -481,6 +767,9 @@ def run_campaign(model, n_trials=N_TRIALS, seed=42, csv_path=CSV_PATH,
     trial_count = n_trials
     out_csv = csv_path
 
+    if workers == 0:
+        workers = os.cpu_count() or 1
+
     fieldnames = ["trial", "x", "y", "vx", "vy",
                   "peak_strut_force_N", "peak_contact_force_N",
                   "peak_stroke_m", "peak_accel_g",
@@ -492,7 +781,11 @@ def run_campaign(model, n_trials=N_TRIALS, seed=42, csv_path=CSV_PATH,
                   "touchdown_x", "touchdown_y",
                   "foot1_x", "foot1_y", "foot2_x", "foot2_y",
                   "foot3_x", "foot3_y", "foot4_x", "foot4_y",
-                  "drawn_vx", "drawn_vy"]
+                  "drawn_vx", "drawn_vy",
+                  "init_tilt_deg", "init_wx", "init_wy", "init_wz",
+                  "friction_scale", "touchdown_vz_target",
+                  "touchdown_vx", "touchdown_vy", "touchdown_vz",
+                  "touchdown_tilt_deg"]
 
     xs  = rng.uniform(SPAWN_MIN, SPAWN_MAX, trial_count)
     ys  = rng.uniform(SPAWN_MIN, SPAWN_MAX, trial_count)
@@ -519,19 +812,71 @@ def run_campaign(model, n_trials=N_TRIALS, seed=42, csv_path=CSV_PATH,
     outcomes_count = {"landed": 0, "tipped": 0, "crashed": 0, "failed": 0, "timeout": 0}
     fail_reason_count = {}
 
+    tasks = [
+        (
+            i,
+            float(xs[i]),
+            float(ys[i]),
+            float(vxs[i]),
+            float(vys[i]),
+            (float(tilt_axes[i, 0]), float(tilt_axes[i, 1])),
+            float(tilt_degs[i]),
+            float(wxs[i]),
+            float(wys[i]),
+            float(wzs[i]),
+            float(friction_scales[i]),
+            float(touchdown_targets[i]),
+            bool(check_belly_contact),
+            bool(rcs_control),
+            leg_mode,
+        )
+        for i in range(trial_count)
+    ]
+
+    if workers > 1 and xml_path is not None and trial_count > 1:
+        max_workers = min(workers, trial_count)
+        with concurrent.futures.ProcessPoolExecutor(
+            max_workers=max_workers,
+            initializer=_worker_init,
+            initargs=(str(xml_path),),
+        ) as executor:
+            trial_iter = executor.map(_worker_run_trial, tasks)
+            trial_results = [r for _idx, r in trial_iter]
+    else:
+        try:
+            hf_sampler = _HFieldSampler(model, data)
+        except ValueError:
+            hf_sampler = None
+        trial_results = [
+            run_trial(
+                model,
+                data,
+                t[1],
+                t[2],
+                t[3],
+                t[4],
+                tilt_axis=t[5],
+                tilt_deg=t[6],
+                wx=t[7],
+                wy=t[8],
+                wz=t[9],
+                friction_scale=t[10],
+                touchdown_vz_target=t[11],
+                hf_sampler=hf_sampler,
+                check_belly_contact=t[12],
+                rcs_control=t[13],
+                leg_mode=t[14],
+            )
+            for t in tasks
+        ]
+
     records = []
     with open(out_csv, "w", newline="") as csvfile:
         writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
         writer.writeheader()
 
-        for i in range(trial_count):
+        for i, r in enumerate(trial_results):
             x, y, vx, vy = xs[i], ys[i], vxs[i], vys[i]
-
-            r = run_trial(model, data, x, y, vx, vy,
-                          tilt_axis=tuple(tilt_axes[i]), tilt_deg=tilt_degs[i],
-                          wx=wxs[i], wy=wys[i], wz=wzs[i],
-                          friction_scale=friction_scales[i],
-                          touchdown_vz_target=touchdown_targets[i])
             outcomes_count[r["outcome"]] += 1
             if r["fail_reason"]:
                 fail_reason_count[r["fail_reason"]] = fail_reason_count.get(r["fail_reason"], 0) + 1
@@ -550,6 +895,16 @@ def run_campaign(model, n_trials=N_TRIALS, seed=42, csv_path=CSV_PATH,
                 "foot3_x": float(r["foot3_x"]), "foot3_y": float(r["foot3_y"]),
                 "foot4_x": float(r["foot4_x"]), "foot4_y": float(r["foot4_y"]),
                 "drawn_vx": float(drawn_vxs[i]), "drawn_vy": float(drawn_vys[i]),
+                "init_tilt_deg": float(tilt_degs[i]),
+                "init_wx": float(wxs[i]),
+                "init_wy": float(wys[i]),
+                "init_wz": float(wzs[i]),
+                "friction_scale": float(friction_scales[i]),
+                "touchdown_vz_target": float(touchdown_targets[i]),
+                "touchdown_vx": float(r["touchdown_vx"]),
+                "touchdown_vy": float(r["touchdown_vy"]),
+                "touchdown_vz": float(r["touchdown_vz"]),
+                "touchdown_tilt_deg": float(r["touchdown_tilt_deg"]),
             }
             records.append(record)
             writer.writerow({
@@ -575,6 +930,16 @@ def run_campaign(model, n_trials=N_TRIALS, seed=42, csv_path=CSV_PATH,
                 "foot4_x": f"{r['foot4_x']:.2f}", "foot4_y": f"{r['foot4_y']:.2f}",
                 "drawn_vx": f"{drawn_vxs[i]:.3f}",
                 "drawn_vy": f"{drawn_vys[i]:.3f}",
+                "init_tilt_deg": f"{tilt_degs[i]:.4f}",
+                "init_wx": f"{wxs[i]:.5f}",
+                "init_wy": f"{wys[i]:.5f}",
+                "init_wz": f"{wzs[i]:.5f}",
+                "friction_scale": f"{friction_scales[i]:.4f}",
+                "touchdown_vz_target": f"{touchdown_targets[i]:.4f}",
+                "touchdown_vx": f"{r['touchdown_vx']:.3f}",
+                "touchdown_vy": f"{r['touchdown_vy']:.3f}",
+                "touchdown_vz": f"{r['touchdown_vz']:.3f}",
+                "touchdown_tilt_deg": f"{r['touchdown_tilt_deg']:.2f}",
             })
             csvfile.flush()
 
@@ -667,6 +1032,12 @@ def main(argv=None):
     )
     parser.add_argument("--no-summary", action="store_true",
                         help="do not merge into summary_stats.json")
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="number of worker processes (default: 1; 0 uses all CPUs)",
+    )
     args = parser.parse_args(argv)
     xml_path = args.xml if args.xml is not None else XML_PATH
     csv_path = args.csv if args.csv is not None else CSV_PATH
@@ -679,6 +1050,8 @@ def main(argv=None):
         csv_path=csv_path,
         record_summary=not args.no_summary,
         zero_horizontal_velocity=args.zero_drift,
+        workers=args.workers,
+        xml_path=xml_path,
     )
 
 if __name__ == "__main__":
